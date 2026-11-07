@@ -87,6 +87,8 @@ closes it and issues a new one.
 | --- | --- |
 | Devices per account | 1 to 8, no duplicates |
 | Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
+| Programs per grant | 0 to 4, no duplicates. An empty list allows no calls. Only a token grant may list programs |
+| Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
 | Per call cap and cap at issue | Greater than zero. The per call cap must not exceed the cap |
 | Expiry at issue | Later than the current unix timestamp |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |

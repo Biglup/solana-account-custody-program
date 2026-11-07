@@ -33,6 +33,7 @@ fn grant(account: &CustodyAccount, per_call_cap: u64, cap: u64) -> Grant {
         remaining: cap,
         expires_at: EXPIRES_AT,
         recipients: vec![],
+        programs: vec![],
         bump: 0,
     }
 }
@@ -150,6 +151,7 @@ proptest! {
             cap,
             expires_at: now(&svm) + LIFETIME,
             recipients: vec![],
+            programs: vec![],
         };
         let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
         let mut remaining = cap;

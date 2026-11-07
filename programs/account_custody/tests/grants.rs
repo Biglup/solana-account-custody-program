@@ -2,8 +2,16 @@
 
 mod common;
 
-use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_RECIPIENTS};
-use anchor_lang::{error::ErrorCode, prelude::Pubkey};
+use account_custody::{
+    CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_PROGRAMS, MAX_RECIPIENTS,
+};
+use anchor_lang::{
+    error::ErrorCode,
+    prelude::{pubkey, Pubkey},
+    solana_program::bpf_loader_upgradeable,
+    system_program,
+};
+use anchor_spl::{associated_token, token, token_2022};
 use common::*;
 use litesvm::LiteSVM;
 use solana_signer::Signer;
@@ -20,6 +28,15 @@ fn sol_params(svm: &LiteSVM) -> IssueGrantParams {
         cap: 1_000,
         expires_at: now(svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
+    }
+}
+
+/// Returns the terms of a grant of a new mint to a new grantee that expires after [`LIFETIME`].
+fn token_params(svm: &LiteSVM) -> IssueGrantParams {
+    IssueGrantParams {
+        mint: Some(Pubkey::new_unique()),
+        ..sol_params(svm)
     }
 }
 
@@ -37,6 +54,7 @@ fn issues_grant_with_every_field() {
         cap: 250,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+        programs: vec![Pubkey::new_unique()],
     };
     let ix = issue_grant_ix(
         &fixture.second_device.pubkey(),
@@ -60,6 +78,7 @@ fn issues_grant_with_every_field() {
     assert_eq!(grant.remaining, params.cap);
     assert_eq!(grant.expires_at, params.expires_at);
     assert_eq!(grant.recipients, params.recipients);
+    assert_eq!(grant.programs, params.programs);
     assert_eq!(grant.bump, bump);
     let account: CustodyAccount = fetch(&svm, &fixture.address);
     assert_eq!(account.next_grant_id, 1);
@@ -309,6 +328,133 @@ fn rejects_duplicate_recipients() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         CustodyError::DuplicateRecipient,
     );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
+}
+
+#[test]
+fn accepts_max_programs_and_max_recipients() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        recipients: (0..MAX_RECIPIENTS).map(|_| Pubkey::new_unique()).collect(),
+        programs: (0..MAX_PROGRAMS).map(|_| Pubkey::new_unique()).collect(),
+        ..token_params(&svm)
+    };
+
+    let address = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        params.clone(),
+    );
+
+    let grant: Grant = fetch(&svm, &address);
+    assert_eq!(grant.recipients, params.recipients);
+    assert_eq!(grant.programs, params.programs);
+}
+
+#[test]
+fn rejects_too_many_programs() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        programs: (0..=MAX_PROGRAMS).map(|_| Pubkey::new_unique()).collect(),
+        ..token_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::TooManyPrograms,
+    );
+}
+
+#[test]
+fn rejects_duplicate_programs() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let program = Pubkey::new_unique();
+    let params = IssueGrantParams {
+        programs: vec![program, Pubkey::new_unique(), program],
+        ..token_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::DuplicateProgram,
+    );
+}
+
+#[test]
+fn rejects_programs_on_sol_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        programs: vec![Pubkey::new_unique()],
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::CallsNeedTokenGrant,
+    );
+}
+
+#[test]
+fn rejects_every_forbidden_program() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let forbidden = [
+        system_program::ID,
+        token::ID,
+        token_2022::ID,
+        associated_token::ID,
+        bpf_loader_upgradeable::ID,
+        pubkey!("BPFLoader2111111111111111111111111111111111"),
+        pubkey!("BPFLoader1111111111111111111111111111111111"),
+        pubkey!("LoaderV411111111111111111111111111111111111"),
+        account_custody::ID,
+    ];
+
+    for program in forbidden {
+        let params = IssueGrantParams {
+            programs: vec![Pubkey::new_unique(), program],
+            ..token_params(&svm)
+        };
+        let ix = issue_grant_ix(
+            &fixture.owner.pubkey(),
+            &fixture.owner.pubkey(),
+            &fixture.address,
+            0,
+            params,
+        );
+
+        assert_custody_error(
+            send(&mut svm, &[ix], &fixture.owner, &[]),
+            CustodyError::ForbiddenProgram,
+        );
+    }
     assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 

@@ -62,4 +62,16 @@ pub enum CustodyError {
     /// The recipient list contains the same key twice.
     #[msg("Duplicate recipient")]
     DuplicateRecipient,
+    /// The program list has more entries than allowed.
+    #[msg("Too many programs")]
+    TooManyPrograms,
+    /// The program list contains the same key twice.
+    #[msg("Duplicate program")]
+    DuplicateProgram,
+    /// A SOL grant lists programs to call.
+    #[msg("Only a token grant can allow program calls")]
+    CallsNeedTokenGrant,
+    /// The program list contains a program that a grant can never allow.
+    #[msg("Program cannot be allowed by a grant")]
+    ForbiddenProgram,
 }

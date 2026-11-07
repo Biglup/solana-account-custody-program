@@ -3,7 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{MAX_DEVICES, MAX_RECIPIENTS},
+    constants::{MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS},
     errors::CustodyError,
 };
 
@@ -71,6 +71,9 @@ pub struct Grant {
     /// Allowed recipients. Empty allows any recipient.
     #[max_len(MAX_RECIPIENTS)]
     pub recipients: Vec<Pubkey>,
+    /// Programs the grantee may call with the vault as signer. Empty allows no calls.
+    #[max_len(MAX_PROGRAMS)]
+    pub programs: Vec<Pubkey>,
     /// Bump of the grant PDA.
     pub bump: u8,
 }
@@ -143,6 +146,7 @@ mod tests {
             remaining: 1,
             expires_at: EXPIRES_AT,
             recipients: vec![],
+            programs: vec![],
             bump: 0,
         }
     }

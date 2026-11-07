@@ -49,6 +49,7 @@ fn issue_to_grantee(
         cap: CAP,
         expires_at: now(svm) + LIFETIME,
         recipients,
+        programs: vec![],
     };
     let grant = issue_grant(svm, &fixture.owner, &fixture.address, 0, params);
     Granted {

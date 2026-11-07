@@ -1,6 +1,6 @@
 # 1. A custom program rather than existing ones
 
-- Status: Accepted
+- Status: Accepted, amended by [0002](0002-contract-calls-through-grant-vaults.md)
 - Date: December 2026
 
 ## Context and Problem

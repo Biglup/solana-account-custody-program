@@ -224,10 +224,10 @@ Attack. Under a call grant, call a listed program that takes more of the
 grant's mint than the caps allow, takes lamports or another mint, or
 changes a token account's owner, delegate or close authority. Assign the
 grant vault to another program or allocate it data. Move lamports out of
-a grant vault token account. Make the vault sign a call. Reach another grant's grant vault, for example to
-withdraw a position another grant opened. Spend a call grant with
-`spend_sol` or `spend_token`. Call back into the program from the
-target.
+a grant vault token account. Make the vault sign a call. Reach another
+grant's grant vault, for example to withdraw a position another grant
+opened. Spend a call grant with `spend_sol` or `spend_token`. Call back
+into the program from the target.
 
 Mitigation. A call is signed only by the grant's own grant vault. The
 vault never signs a call, so its funds and token accounts are out of
@@ -242,8 +242,18 @@ outflow of the grant's mint within both caps. `fund_grant` funds only
 call grants (`NotCallGrant`), and a call grant cannot transfer
 (`CallGrantCannotTransfer`). The runtime refuses reentry.
 
-The most a call grant's agent can lose is what its grant vault holds.
-Only tokens a device funds, or that calls bring in, are there.
+The most a call grant puts at risk is everything its grant vault
+holds, including positions it owns in other programs. Within that, a
+call can move out the grant's mint within the caps and what a position
+holds. Lamports and other mints in the checked accounts cannot leave.
+What a grant vault holds was funded by a device, brought in by calls,
+opened by a device with `device_call`, or sent by anyone.
+
+A grant lists at most 4 distinct programs, only on a token grant, and
+none of `FORBIDDEN_PROGRAMS`. `fund_grant` moves tokens only from the
+vault's associated token account of the grant's mint. A device sweeps a
+grant vault or calls with it at any time, even after the grant is
+closed.
 
 Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
 `swap_lowers_remaining_by_net_outflow`,
@@ -252,7 +262,19 @@ Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
 `rejects_revoked_grant`, `rejects_expired_grant`,
 `call_cannot_reach_account_vault`, `call_grant_cannot_spend_tokens`,
 `call_grant_cannot_spend_sol`, `rejects_reentry_from_called_program`,
-`attack_cross_grant_position_withdrawal`, `rejects_funding_transfer_grant`.
+`attack_cross_grant_position_withdrawal`, `rejects_funding_transfer_grant`,
+`rejects_funding_with_another_mint`, `calls_at_expiry`,
+`allows_any_listed_program`, `sol_grant_cannot_allow_calls`,
+`funds_grant_vault_from_vault`, `funds_grant_vault_again`,
+`funds_grant_vault_paid_by_separate_payer`,
+`sweep_returns_both_mints_and_rent_to_vault`,
+`sweeps_lamports_of_grant_vault`,
+`sweeps_grant_vault_after_grant_is_closed`, `device_call_has_no_cap`,
+`device_call_unwinds_position_of_grant`. In
+[grants.rs](../programs/account_custody/tests/grants.rs):
+`rejects_too_many_programs`, `rejects_duplicate_programs`,
+`rejects_programs_on_sol_grant`, `rejects_every_forbidden_program`,
+`accepts_max_programs_and_max_recipients`.
 In [attacks.rs](../programs/account_custody/tests/attacks.rs), each
 having the grant vault sign a hostile test exchange instruction:
 `attack_call_take_more_beyond_per_call_cap`,
@@ -340,7 +362,9 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **Listed programs.** A device that lists a program in a call grant
   trusts it with what the grant vault holds. The checks bound what a
   call takes from the grant vault's token accounts, not what the
-  program does with a position the grant vault owns.
+  program does with a position the grant vault owns. They also do not
+  check the price: a listed program is trusted not to trade at a bad
+  rate, and within the caps it can return less than a fair amount.
 - **The runtime.** The program relies on the Solana runtime for
   signatures, account ownership, the clock and the system and SPL Token
   programs.
@@ -355,7 +379,8 @@ Tests: `creates_account_paid_by_separate_payer`,
   `Clock` sysvar's unix timestamp, not wall time.
 - **Rent is not returned to the payer.** Closing a grant moves its rent
   to the vault. The `CustodyAccount` is never closed, so its rent stays
-  locked.
+  locked. Sweeping a grant vault token account moves its rent to the
+  vault, not to the payer of `fund_grant`.
 - **Dead grants stay on chain** until a device closes them.
 - **The owner key fixes the address.** It can create only one account,
   even after a device removes it. Other devices need the owner's public
@@ -366,10 +391,22 @@ Tests: `creates_account_paid_by_separate_payer`,
   cannot be moved by the program. A grant vault's other token accounts
   and positions can be moved by a device with `device_call`.
 - **Positions are not checked.** A call checks only the grant vault and
-  its SPL Token and Token-2022 accounts among the forwarded accounts. A
-  position the grant vault owns in another program is not checked, so
-  the grantee can move what a position holds, which already counted
-  against the caps when it left the grant vault.
+  its SPL Token and Token-2022 accounts among the forwarded accounts.
+  The grantee can move what a position owned by the grant vault holds,
+  through any listed program that allows it. This includes positions a
+  device opened with `device_call`, and any yield a position earned.
+- **Anyone can send to a grant vault.** Anyone can send tokens or
+  lamports to a grant vault. Tokens of the grant's mint sent there can
+  be spent by its grantee within the caps, like funded tokens.
+- **Sweeping needs token accounts.** `sweep_grant_vault` closes one
+  grant vault token account per call and needs the vault's associated
+  token account for the mint to exist; it does not create it. A grant
+  vault holding lamports and no token account is swept with
+  `device_call`, through a system program transfer.
+- **Transaction size.** A transaction is at most 1232 bytes and can
+  lock a bounded number of accounts. Every account a call forwards is
+  listed in the transaction, so aggregator routes through many accounts
+  need address lookup tables, and some may not fit.
 - **Token-2022 extension state is not checked.** A call can change the
   extension state of a grant vault's Token-2022 account, such as its
   required memo or confidential transfer configuration. The checks do

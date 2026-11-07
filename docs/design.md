@@ -2,11 +2,13 @@
 
 The program is one Anchor program with thirteen instructions. It stores
 two kinds of account and signs for two more, the vault and the grant
-vaults. This document describes them,
-the checks each instruction makes, and how the design maps to the
-Cardano contract. Terms are defined in the [overview](overview.md).
+vaults. This document describes them, the checks each instruction makes,
+and how the design maps to the Cardano contract. Terms are defined in
+the [overview](overview.md).
 Why a custom program rather than an existing one is recorded in
-[ADR 0001](adr/0001-a-custom-program-rather-than-existing-ones.md).
+[ADR 0001](adr/0001-a-custom-program-rather-than-existing-ones.md), and
+why calls are signed by grant vaults in
+[ADR 0002](adr/0002-contract-calls-through-grant-vaults.md).
 
 ## Accounts
 
@@ -17,7 +19,7 @@ Why a custom program rather than an existing one is recorded in
 | `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | SPL Token associated token account | The tokens of one mint |
 | Grant vault | System account with no data, one per grant id | What a call grant can use. It signs the grant's calls and is the authority of its own token accounts |
-| Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices or received in calls |
+| Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices, received in calls or sent by anyone |
 
 The structs are in [state.rs](../programs/account_custody/src/state.rs).
 A `mint` of `None` marks a SOL grant. The vault token accounts are not
@@ -148,7 +150,8 @@ Before the call it records a snapshot of:
   are its lamports minus its amount. An address listed more than once is
   recorded once.
 
-After the call it verifies, in this order:
+After the call it verifies the grant vault, then each recorded token
+account in turn, in this order:
 
 1. The grant vault is still owned by the system program and holds no
    data (`VaultChanged`).
@@ -184,8 +187,15 @@ A device moves tokens of the grant's mint into the grant vault with
 dead or closed grant's grant vault. It moves one mint at a time and
 closes that token account, and moves any lamports of the grant vault to
 the vault. `fund_grant` and `sweep_grant_vault` handle SPL Token only.
-Anything else a grant vault holds, such as a position in another
+`sweep_grant_vault` needs a grant vault token account to close, and
+needs the vault's associated token account for the mint to exist; it
+does not create it. Anything else a grant vault holds, such as
+lamports when it has no token account left, a position in another
 program or a Token-2022 balance, a device moves with `device_call`.
+
+Anyone can send tokens or lamports to a grant vault. Tokens of the
+grant's mint sent there can be used by its agent as if a device had
+funded them.
 
 ## Grant validation
 
@@ -237,5 +247,6 @@ What is dropped, and why:
   input to an agent spend of the same UTxO. A Solana transaction writes
   to accounts instead of consuming UTxOs, so none are needed.
 
-v1 leaves out Token-2022 mints, passkey (secp256r1)
-devices, staking and in-place grant renewal.
+The program leaves out Token-2022 mints for transfers, funding and
+sweeps, passkey (secp256r1) devices, staking and in-place grant
+renewal.

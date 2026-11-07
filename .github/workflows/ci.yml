@@ -2,15 +2,21 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ANCHOR_VERSION: 1.2.2
+  ANCHOR_SHA256: e2c35a973bcfe476f3a89b120e99820f917229faf33d3e71f6625bd94199e741
   CARGO_TERM_COLOR: always
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -28,9 +34,9 @@ jobs:
 
       - name: Install Anchor
         run: |
-          cargo install --git https://github.com/solana-foundation/anchor --tag "v$ANCHOR_VERSION" avm --locked
-          avm install "$ANCHOR_VERSION"
-          avm use "$ANCHOR_VERSION"
+          curl -sSfL -o "$HOME/.cargo/bin/anchor" "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $HOME/.cargo/bin/anchor" | sha256sum -c -
+          chmod +x "$HOME/.cargo/bin/anchor"
 
       - name: Lint
         run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings

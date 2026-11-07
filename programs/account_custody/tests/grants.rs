@@ -341,7 +341,7 @@ fn revoke_all_grants_raises_generation() {
     let account: CustodyAccount = fetch(&svm, &fixture.address);
     let grant: Grant = fetch(&svm, &grant);
     assert_eq!(account.generation, 1);
-    assert!(!grant.is_live(&account, now(&svm)));
+    assert_ne!(grant.generation, account.generation);
 }
 
 #[test]

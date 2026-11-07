@@ -4,6 +4,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
+    approval::approvers,
     constants::ACCOUNT_SEED,
     errors::CustodyError,
     state::{CustodyAccount, Grant},
@@ -30,15 +31,23 @@ pub struct RenewGrantParams {
 }
 
 /// Accounts of the `renew_grant` instruction.
+///
+/// The device, the second device and the third device must include the
+/// account's threshold of distinct devices.
 #[derive(Accounts)]
 pub struct RenewGrant<'info> {
     /// A device of the account.
     pub device: Signer<'info>,
+    /// Another device approving the instruction, or none.
+    pub second_device: Option<Signer<'info>>,
+    /// A third device approving the instruction, or none.
+    pub third_device: Option<Signer<'info>>,
     /// The account the grant belongs to.
     #[account(
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
         bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice
+        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
+        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The grant to renew, live and possibly expired.

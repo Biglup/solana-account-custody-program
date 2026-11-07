@@ -71,6 +71,7 @@ fn removed_device_cannot_withdraw() {
         &fixture.owner.pubkey(),
         &fixture.address,
         vec![fixture.owner.pubkey()],
+        1,
     );
     send(&mut svm, &[ix], &fixture.owner, &[]).expect("set_devices failed");
     let ix = withdraw_sol_ix(

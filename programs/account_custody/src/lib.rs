@@ -2,7 +2,9 @@
 //!
 //! Each user owns one permanent account: a vault address that anyone can
 //! deposit SOL or tokens of SPL Token or Token-2022 to, controlled by up to
-//! [`MAX_DEVICES`] device keys with full authority. Devices issue and renew
+//! [`MAX_DEVICES`] device keys. Sensitive instructions need a threshold of
+//! distinct devices to sign, while any one device can stop agents and
+//! recover a grant vault's funds. Devices issue and renew
 //! grants that let agent keys move one asset out of the vault within a per
 //! call cap, a remaining cap that can refill every period, an expiry and an
 //! optional recipient list. A token grant that lists programs is a call
@@ -10,6 +12,7 @@
 //! grant vault as signer, bounded by the same caps, and devices fund and
 //! sweep that grant vault.
 
+pub mod approval;
 pub mod call;
 pub mod constants;
 pub mod errors;
@@ -31,23 +34,34 @@ declare_id!("CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH");
 pub mod account_custody {
     use super::*;
 
-    /// Creates the account of `owner` controlled by `devices`.
-    pub fn create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) -> Result<()> {
-        instructions::create_account::handle_create_account(ctx, devices)
+    /// Creates the account of `owner` controlled by `devices`, needing
+    /// `threshold` of them to approve sensitive instructions.
+    pub fn create_account(
+        ctx: Context<CreateAccount>,
+        devices: Vec<Pubkey>,
+        threshold: u8,
+    ) -> Result<()> {
+        instructions::create_account::handle_create_account(ctx, devices, threshold)
     }
 
-    /// Replaces the account's device list with `devices`. Any device may sign.
-    pub fn set_devices(ctx: Context<SetDevices>, devices: Vec<Pubkey>) -> Result<()> {
-        instructions::set_devices::handle_set_devices(ctx, devices)
+    /// Replaces the account's device list with `devices` and its threshold
+    /// with `threshold`. Needs the current threshold of devices.
+    pub fn set_devices(
+        ctx: Context<SetDevices>,
+        devices: Vec<Pubkey>,
+        threshold: u8,
+    ) -> Result<()> {
+        instructions::set_devices::handle_set_devices(ctx, devices, threshold)
     }
 
-    /// Transfers `amount` lamports from the vault to any address. Any device may sign.
+    /// Transfers `amount` lamports from the vault to any address. Needs the
+    /// threshold of devices.
     pub fn withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
         instructions::withdraw_sol::handle_withdraw_sol(ctx, amount)
     }
 
     /// Transfers `amount` tokens from the vault token account to any token
-    /// account of the same mint. Any device may sign.
+    /// account of the same mint. Needs the threshold of devices.
     pub fn withdraw_token<'info>(
         ctx: Context<'info, WithdrawToken<'info>>,
         amount: u64,
@@ -56,26 +70,26 @@ pub mod account_custody {
     }
 
     /// Issues a grant that lets `params.grantee` spend one asset from the
-    /// vault. Any device may sign.
+    /// vault. Needs the threshold of devices.
     pub fn issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
         instructions::issue_grant::handle_issue_grant(ctx, params)
     }
 
     /// Renews a live grant of the account, expired or not, with the terms in
     /// `params`, its remaining cap set to `params.cap` and a new period
-    /// starting now. Any device may sign.
+    /// starting now. Needs the threshold of devices.
     pub fn renew_grant(ctx: Context<RenewGrant>, params: RenewGrantParams) -> Result<()> {
         instructions::renew_grant::handle_renew_grant(ctx, params)
     }
 
     /// Closes a grant of the account, live or dead, and returns its rent to
-    /// the vault. Any device may sign.
+    /// the vault. Any one device may sign.
     pub fn close_grant(ctx: Context<CloseGrant>) -> Result<()> {
         instructions::close_grant::handle_close_grant(ctx)
     }
 
     /// Revokes every grant of the account by raising its generation. Any
-    /// device may sign.
+    /// one device may sign.
     pub fn revoke_all_grants(ctx: Context<RevokeAllGrants>) -> Result<()> {
         instructions::revoke_all_grants::handle_revoke_all_grants(ctx)
     }
@@ -105,14 +119,14 @@ pub mod account_custody {
 
     /// Transfers `amount` tokens of the grant's mint from the vault token
     /// account to the grant vault token account, creating it if missing.
-    /// Any device may sign.
+    /// Needs the threshold of devices.
     pub fn fund_grant<'info>(ctx: Context<'info, FundGrant<'info>>, amount: u64) -> Result<()> {
         instructions::fund_grant::handle_fund_grant(ctx, amount)
     }
 
     /// Moves every token of one mint and every lamport of the grant vault of
     /// grant `grant_id` to the vault, and closes the grant vault token
-    /// account. Any device may sign.
+    /// account. Any one device may sign.
     pub fn sweep_grant_vault<'info>(
         ctx: Context<'info, SweepGrantVault<'info>>,
         grant_id: u64,
@@ -121,8 +135,8 @@ pub mod account_custody {
     }
 
     /// Calls any program with `data` and the remaining accounts, with the
-    /// grant vault of grant `grant_id` as signer and no cap. Any device may
-    /// sign.
+    /// grant vault of grant `grant_id` as signer and no cap. Needs the
+    /// threshold of devices.
     pub fn device_call<'info>(
         ctx: Context<'info, DeviceCall<'info>>,
         grant_id: u64,

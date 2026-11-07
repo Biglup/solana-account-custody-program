@@ -489,7 +489,12 @@ fn attack_missing_signer_owner_on_create_account() {
     let mut svm = setup();
     let victim = Pubkey::new_unique();
     let attacker = funded_keypair(&mut svm);
-    let ix = create_account_ix(&victim, &attacker.pubkey(), vec![victim, attacker.pubkey()]);
+    let ix = create_account_ix(
+        &victim,
+        &attacker.pubkey(),
+        vec![victim, attacker.pubkey()],
+        1,
+    );
 
     assert_anchor_error(
         send(&mut svm, &[without_signer(ix, &victim)], &attacker, &[]),
@@ -508,6 +513,7 @@ fn attack_missing_signer_device_on_set_devices() {
         &victim.owner.pubkey(),
         &victim.address,
         vec![attacker.pubkey()],
+        1,
     );
 
     assert_anchor_error(
@@ -547,6 +553,26 @@ fn attack_missing_signer_device_on_withdraw_sol() {
         ErrorCode::AccountNotSigner,
     );
     assert_eq!(balance(&svm, &victim.vault), DEPOSIT);
+}
+
+/// One stolen device of a two of two account cannot withdraw by listing the
+/// other device as an approver without its signature.
+#[test]
+fn attack_missing_signer_approver_on_withdraw_sol() {
+    let mut svm = setup();
+    let stolen = funded_keypair(&mut svm);
+    let other = Pubkey::new_unique();
+    let address = create_account(&mut svm, &stolen, vec![stolen.pubkey(), other], 2);
+    let vault = vault_pda(&address).0;
+    transfer_sol(&mut svm, &stolen, &vault, DEPOSIT);
+    let ix = withdraw_sol_ix(&stolen.pubkey(), &address, &stolen.pubkey(), DEPOSIT);
+    let ix = with_approvals(ix, &[&other]);
+
+    assert_anchor_error(
+        send(&mut svm, &[without_signer(ix, &other)], &stolen, &[]),
+        ErrorCode::AccountNotSigner,
+    );
+    assert_eq!(balance(&svm, &vault), DEPOSIT);
 }
 
 /// Listing a device without its signature cannot issue a grant.
@@ -1167,6 +1193,7 @@ fn attack_duplicate_devices_signer_fills_every_slot() {
         &fixture.owner.pubkey(),
         &fixture.address,
         vec![fixture.owner.pubkey(); MAX_DEVICES],
+        1,
     );
 
     assert_custody_error(

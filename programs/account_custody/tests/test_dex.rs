@@ -378,7 +378,7 @@ fn reenter_calls_custody_program_with_user_signature() {
     let mut svm = setup_with_test_dex();
     let trader = create_trader(&mut svm);
     let user = trader.user.pubkey();
-    let inner = create_account_ix(&user, &user, vec![user]);
+    let inner = create_account_ix(&user, &user, vec![user], 1);
     let ix = reenter_ix(&user, inner);
 
     send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("reenter failed");

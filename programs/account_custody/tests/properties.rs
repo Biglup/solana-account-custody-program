@@ -58,6 +58,7 @@ fn account() -> CustodyAccount {
     CustodyAccount {
         owner: Pubkey::new_unique(),
         devices: vec![Pubkey::new_unique()],
+        threshold: 1,
         generation: 0,
         next_grant_id: 0,
         bump: 0,
@@ -84,30 +85,33 @@ fn spend_all(per_call_cap: u64, cap: u64, amounts: &[u64]) -> (Vec<u64>, Grant) 
     (accepted, grant)
 }
 
-/// Spends under a grant with the given caps that refills every
-/// [`MIN_PERIOD`] from timestamp 0, waiting each step's seconds before
-/// spending its amount.
+/// Spends under a grant with the given caps that refills every `period`
+/// from timestamp `start`, waiting each step's seconds before spending its
+/// amount.
 ///
 /// Returns the accepted total of each period by period index, the grant
 /// after the last spend and the timestamp of the last spend.
 fn spend_over_time(
     per_call_cap: u64,
     cap: u64,
+    period: i64,
+    start: i64,
     steps: &[(i64, u64)],
 ) -> (BTreeMap<i64, u128>, Grant, i64) {
     let account = account();
     let mut grant = Grant {
-        period: MIN_PERIOD,
+        period,
+        last_reset: start,
         expires_at: i64::MAX,
         ..grant(&account, per_call_cap, cap)
     };
     let recipient = Pubkey::new_unique();
     let mut spent = BTreeMap::new();
-    let mut now = 0;
+    let mut now = start;
     for (wait, amount) in steps {
         now += wait;
         if grant.spend(&account, now, *amount, &recipient).is_ok() {
-            *spent.entry(now / MIN_PERIOD).or_default() += u128::from(*amount);
+            *spent.entry((now - start) / period).or_default() += u128::from(*amount);
         }
     }
     (spent, grant, now)
@@ -128,11 +132,19 @@ fn amounts() -> impl Strategy<Value = Vec<u64>> {
     prop::collection::vec(prop_oneof![0..=1_200u64, any::<u64>()], 1..32)
 }
 
-/// Steps of a wait, from none to a few periods, and a spend amount.
-fn steps() -> impl Strategy<Value = Vec<(i64, u64)>> {
-    let wait = prop_oneof![0..=MIN_PERIOD / 4, 0..=3 * MIN_PERIOD];
-    let amount = prop_oneof![0..=1_200u64, any::<u64>()];
-    prop::collection::vec((wait, amount), 1..64)
+/// A period of at least [`MIN_PERIOD`], and steps of a wait, from none to
+/// a few periods, and a spend amount.
+fn period_and_steps() -> impl Strategy<Value = (i64, Vec<(i64, u64)>)> {
+    (MIN_PERIOD..=10 * MIN_PERIOD).prop_flat_map(|period| {
+        let wait = prop_oneof![0..=period / 4, 0..=3 * period];
+        let amount = prop_oneof![0..=1_200u64, any::<u64>()];
+        (Just(period), prop::collection::vec((wait, amount), 1..64))
+    })
+}
+
+/// A non zero unix timestamp at which a refilling grant starts.
+fn start() -> impl Strategy<Value = i64> {
+    1..=i64::from(u32::MAX)
 }
 
 /// A per call cap and a cap that `issue_grant` accepts.
@@ -185,27 +197,29 @@ proptest! {
     fn spent_per_period_never_exceeds_cap(
         per_call_cap in cap(),
         cap in cap(),
-        steps in steps(),
+        (period, steps) in period_and_steps(),
+        start in start(),
     ) {
-        let (spent, _, _) = spend_over_time(per_call_cap, cap, &steps);
+        let (spent, _, _) = spend_over_time(per_call_cap, cap, period, start, &steps);
 
         prop_assert!(spent.values().all(|total| *total <= u128::from(cap)));
     }
 
-    /// Under a refilling grant, the current period starts at a whole number
-    /// of periods, and the remaining cap is the cap minus what was accepted
-    /// within it.
+    /// Under a refilling grant, the current period starts a whole number
+    /// of periods after the start, and the remaining cap is the cap minus
+    /// what was accepted within it.
     #[test]
     fn remaining_is_cap_minus_spent_in_current_period(
         per_call_cap in cap(),
         cap in cap(),
-        steps in steps(),
+        (period, steps) in period_and_steps(),
+        start in start(),
     ) {
-        let (spent, grant, now) = spend_over_time(per_call_cap, cap, &steps);
-        let period = now / MIN_PERIOD;
-        let spent_now = spent.get(&period).copied().unwrap_or_default();
+        let (spent, grant, now) = spend_over_time(per_call_cap, cap, period, start, &steps);
+        let index = (now - start) / period;
+        let spent_now = spent.get(&index).copied().unwrap_or_default();
 
-        prop_assert_eq!(grant.last_reset, period * MIN_PERIOD);
+        prop_assert_eq!(grant.last_reset, start + index * period);
         prop_assert_eq!(u128::from(grant.remaining), u128::from(cap) - spent_now);
     }
 }

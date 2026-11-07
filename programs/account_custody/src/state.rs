@@ -3,21 +3,28 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS, MIN_PERIOD},
+    constants::{
+        FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS, MAX_THRESHOLD, MIN_PERIOD,
+    },
     errors::CustodyError,
 };
 
 /// A user's smart account, controlled by its device keys.
 ///
 /// Its vault PDA holds the funds and is the account's permanent address.
+/// Sensitive instructions need `threshold` distinct devices to sign. Any
+/// one device can still close grants, revoke every grant and sweep a grant
+/// vault.
 #[account]
 #[derive(InitSpace)]
 pub struct CustodyAccount {
     /// Key that created the account. Part of the seeds, never changes.
     pub owner: Pubkey,
-    /// Device keys, any of which has full authority over the account.
+    /// Device keys that approve the account's instructions.
     #[max_len(MAX_DEVICES)]
     pub devices: Vec<Pubkey>,
+    /// Number of distinct devices that must sign a sensitive instruction.
+    pub threshold: u8,
     /// Grants issued under an older generation are dead.
     pub generation: u64,
     /// Id assigned to the next issued grant.
@@ -34,11 +41,33 @@ impl CustodyAccount {
         self.devices.contains(key)
     }
 
-    /// Checks that `devices` holds 1 to [`MAX_DEVICES`] distinct keys.
-    pub fn validate_devices(devices: &[Pubkey]) -> Result<()> {
+    /// Returns how many distinct devices of the account are among `signers`.
+    ///
+    /// A key listed more than once counts once, and a key that is not a
+    /// device counts for nothing.
+    pub fn approvals(&self, signers: &[Pubkey]) -> usize {
+        self.devices
+            .iter()
+            .filter(|device| signers.contains(device))
+            .count()
+    }
+
+    /// Returns whether `signers` give at least `threshold` approvals.
+    pub fn is_approved(&self, signers: &[Pubkey]) -> bool {
+        self.approvals(signers) >= usize::from(self.threshold)
+    }
+
+    /// Checks that `devices` holds 1 to [`MAX_DEVICES`] distinct keys and
+    /// that `threshold` is 1 to the number of devices, at most
+    /// [`MAX_THRESHOLD`].
+    pub fn validate_devices(devices: &[Pubkey], threshold: u8) -> Result<()> {
         require!(!devices.is_empty(), CustodyError::NoDevices);
         require!(devices.len() <= MAX_DEVICES, CustodyError::TooManyDevices);
         require!(is_distinct(devices), CustodyError::DuplicateDevice);
+        require!(
+            (1..=MAX_THRESHOLD).contains(&threshold) && usize::from(threshold) <= devices.len(),
+            CustodyError::InvalidThreshold
+        );
         Ok(())
     }
 }
@@ -95,9 +124,8 @@ impl Grant {
     ///
     /// The per call cap must be greater than zero and at most the cap, the
     /// period zero or at least [`MIN_PERIOD`], the expiry in the future and
-    /// the recipients at most
-    /// [`MAX_RECIPIENTS`] distinct keys. The programs must be at most
-    /// [`MAX_PROGRAMS`] distinct keys, none of them in
+    /// the recipients at most [`MAX_RECIPIENTS`] distinct keys. The programs
+    /// must be at most [`MAX_PROGRAMS`] distinct keys, none of them in
     /// [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
     pub fn check_terms(&self, now: i64) -> Result<()> {
         require!(
@@ -223,6 +251,7 @@ mod tests {
         CustodyAccount {
             owner: Pubkey::new_unique(),
             devices: vec![],
+            threshold: 1,
             generation,
             next_grant_id: 0,
             bump: 0,
@@ -332,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn refill_leaves_grant_unchanged_before_last_reset() {
+        let mut grant = Grant {
+            last_reset: PERIOD,
+            ..spent_grant(PERIOD)
+        };
+
+        grant.refill(PERIOD - 1).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (0, PERIOD));
+    }
+
+    #[test]
     fn refill_does_not_raise_remaining_within_period() {
         let mut grant = spent_grant(PERIOD);
         grant.refill(PERIOD).expect("refill failed");
@@ -374,6 +415,63 @@ mod tests {
             let grant = Grant { period, ..grant(0) };
 
             grant.check_terms(0).expect("check_terms failed");
+        }
+    }
+
+    /// Returns an account with `devices` devices needing `threshold` of them.
+    fn devices_account(devices: usize, threshold: u8) -> CustodyAccount {
+        CustodyAccount {
+            devices: (0..devices).map(|_| Pubkey::new_unique()).collect(),
+            threshold,
+            ..account(0)
+        }
+    }
+
+    #[test]
+    fn approvals_count_duplicate_device_once() {
+        let account = devices_account(3, 2);
+        let device = account.devices[0];
+
+        assert_eq!(account.approvals(&[device, device]), 1);
+        assert!(!account.is_approved(&[device, device]));
+    }
+
+    #[test]
+    fn approvals_ignore_non_devices() {
+        let account = devices_account(3, 2);
+        let signers = [account.devices[0], Pubkey::new_unique()];
+
+        assert_eq!(account.approvals(&signers), 1);
+        assert!(!account.is_approved(&signers));
+    }
+
+    #[test]
+    fn approvals_reach_threshold_with_distinct_devices() {
+        let account = devices_account(3, 2);
+        let signers = [account.devices[2], account.devices[0]];
+
+        assert_eq!(account.approvals(&signers), 2);
+        assert!(account.is_approved(&signers));
+    }
+
+    #[test]
+    fn validate_devices_accepts_threshold_bounds() {
+        for (devices, threshold) in [(1, 1), (2, 2), (MAX_DEVICES, MAX_THRESHOLD)] {
+            let devices = devices_account(devices, threshold).devices;
+
+            CustodyAccount::validate_devices(&devices, threshold).expect("validate_devices failed");
+        }
+    }
+
+    #[test]
+    fn validate_devices_refuses_threshold_out_of_bounds() {
+        for (devices, threshold) in [(1, 0), (2, 3), (MAX_DEVICES, MAX_THRESHOLD + 1)] {
+            let devices = devices_account(devices, threshold).devices;
+
+            assert_eq!(
+                CustodyAccount::validate_devices(&devices, threshold),
+                Err(CustodyError::InvalidThreshold.into())
+            );
         }
     }
 }

@@ -3,6 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
+    approval::approvers,
     constants::{ACCOUNT_SEED, GRANT_SEED},
     errors::CustodyError,
     state::{CustodyAccount, Grant},
@@ -33,10 +34,17 @@ pub struct IssueGrantParams {
 }
 
 /// Accounts of the `issue_grant` instruction.
+///
+/// The device, the second device and the third device must include the
+/// account's threshold of distinct devices.
 #[derive(Accounts)]
 pub struct IssueGrant<'info> {
     /// A device of the account.
     pub device: Signer<'info>,
+    /// Another device approving the instruction, or none.
+    pub second_device: Option<Signer<'info>>,
+    /// A third device approving the instruction, or none.
+    pub third_device: Option<Signer<'info>>,
     /// Pays the rent of the new grant. May differ from the device.
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -45,7 +53,8 @@ pub struct IssueGrant<'info> {
         mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
         bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice
+        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
+        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The new grant, at the account's next grant id.

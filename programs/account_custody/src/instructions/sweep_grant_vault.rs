@@ -17,7 +17,7 @@ use crate::{
 #[derive(Accounts)]
 #[instruction(grant_id: u64)]
 pub struct SweepGrantVault<'info> {
-    /// A device of the account.
+    /// Any one device of the account, whatever the threshold.
     pub device: Signer<'info>,
     /// The account the grant vault belongs to.
     #[account(

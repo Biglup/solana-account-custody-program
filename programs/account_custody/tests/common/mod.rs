@@ -12,7 +12,7 @@ use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
     prelude::Pubkey,
     solana_program::instruction::{error::InstructionError, Instruction},
-    system_program, AccountDeserialize, InstructionData, ToAccountMetas,
+    system_program, AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas,
 };
 use litesvm::{types::TransactionResult, LiteSVM};
 use litesvm_token::{
@@ -22,6 +22,7 @@ use litesvm_token::{
 use solana_clock::Clock;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
+use solana_system_interface::error::SystemError;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
 
@@ -305,6 +306,31 @@ pub fn fetch<T: AccountDeserialize>(svm: &LiteSVM, address: &Pubkey) -> T {
     T::try_deserialize(&mut account.data.as_slice()).expect("account data is invalid")
 }
 
+/// Copies the account at `source` to `address` with `owner` as owner and
+/// `value` written over its data.
+pub fn forge_account<T: AccountSerialize>(
+    svm: &mut LiteSVM,
+    source: &Pubkey,
+    address: &Pubkey,
+    owner: &Pubkey,
+    value: &T,
+) {
+    let mut account = svm.get_account(source).expect("account not found");
+    let mut data = Vec::new();
+    value
+        .try_serialize(&mut data)
+        .expect("serialization failed");
+    account.data[..data.len()].copy_from_slice(&data);
+    account.owner = *owner;
+    svm.set_account(*address, account)
+        .expect("set account failed");
+}
+
+/// Overwrites the data of the program account at `address` with `value`.
+pub fn overwrite_account<T: AccountSerialize>(svm: &mut LiteSVM, address: &Pubkey, value: &T) {
+    forge_account(svm, address, address, &PROGRAM_ID, value);
+}
+
 /// Returns the lamports held at `address`, zero when it does not exist.
 pub fn balance(svm: &LiteSVM, address: &Pubkey) -> u64 {
     svm.get_balance(address).unwrap_or(0)
@@ -331,6 +357,19 @@ pub fn create_ata(svm: &mut LiteSVM, payer: &Keypair, mint: &Pubkey, owner: &Pub
         .owner(owner)
         .send()
         .expect("create associated token account failed")
+}
+
+/// Creates a token account of `mint` owned by `owner` at a new keypair address.
+pub fn create_token_account(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Pubkey {
+    litesvm_token::CreateAccount::new(svm, payer, mint)
+        .owner(owner)
+        .send()
+        .expect("create token account failed")
 }
 
 /// Mints `amount` of `mint` into `destination`, signed by the mint `authority`.
@@ -385,6 +424,11 @@ pub fn assert_custody_error(result: TransactionResult, expected: CustodyError) {
 
 /// Asserts that `result` failed with the Anchor framework error `expected`.
 pub fn assert_anchor_error(result: TransactionResult, expected: ErrorCode) {
+    assert_error_code(result, expected as u32);
+}
+
+/// Asserts that `result` failed with the system program error `expected`.
+pub fn assert_system_error(result: TransactionResult, expected: SystemError) {
     assert_error_code(result, expected as u32);
 }
 

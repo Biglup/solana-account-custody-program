@@ -1,0 +1,615 @@
+//! Tests for grantees spending SOL and SPL tokens from an account vault.
+
+#![allow(clippy::result_large_err)]
+
+mod common;
+
+use account_custody::{CustodyError, Grant, IssueGrantParams};
+use anchor_lang::{error::ErrorCode, prelude::Pubkey};
+use common::*;
+use litesvm::{types::TransactionResult, LiteSVM};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+/// Lamports or tokens deposited to the vault before each spend.
+const DEPOSIT: u64 = 1_000_000_000;
+
+/// Per call cap of the test grants.
+const PER_CALL_CAP: u64 = 100_000_000;
+
+/// Total cap of the test grants.
+const CAP: u64 = 250_000_000;
+
+/// Seconds between issuance and the expiry of the test grants.
+const LIFETIME: i64 = 3_600;
+
+/// An account with funds in its vault and a grant to an agent key.
+struct Granted {
+    /// The account and its devices.
+    fixture: Fixture,
+    /// Key allowed to spend under the grant.
+    grantee: Keypair,
+    /// Address of the grant.
+    grant: Pubkey,
+}
+
+/// Issues grant 0 of `fixture` for `mint` to a new grantee, allowing `recipients`.
+fn issue_to_grantee(
+    svm: &mut LiteSVM,
+    fixture: Fixture,
+    mint: Option<Pubkey>,
+    recipients: Vec<Pubkey>,
+) -> Granted {
+    let grantee = funded_keypair(svm);
+    let params = IssueGrantParams {
+        grantee: grantee.pubkey(),
+        mint,
+        per_call_cap: PER_CALL_CAP,
+        cap: CAP,
+        expires_at: now(svm) + LIFETIME,
+        recipients,
+    };
+    let grant = issue_grant(svm, &fixture.owner, &fixture.address, 0, params);
+    Granted {
+        fixture,
+        grantee,
+        grant,
+    }
+}
+
+/// Creates an account holding [`DEPOSIT`] lamports and a SOL grant allowing `recipients`.
+fn sol_grant(svm: &mut LiteSVM, recipients: Vec<Pubkey>) -> Granted {
+    let fixture = account_with_two_devices(svm);
+    let depositor = funded_keypair(svm);
+    transfer_sol(svm, &depositor, &fixture.vault, DEPOSIT);
+    issue_to_grantee(svm, fixture, None, recipients)
+}
+
+/// An account holding tokens and a grant for their mint.
+struct TokenGranted {
+    /// The account, its grantee and grant.
+    granted: Granted,
+    /// Mint of the granted token.
+    mint: Pubkey,
+    /// Vault token account holding [`DEPOSIT`] tokens.
+    vault_ata: Pubkey,
+}
+
+/// Creates an account holding [`DEPOSIT`] tokens and a grant for their mint allowing `recipients`.
+fn token_grant(svm: &mut LiteSVM, recipients: Vec<Pubkey>) -> TokenGranted {
+    let fixture = account_with_two_devices(svm);
+    let (mint, vault_ata) = deposit_tokens(svm, &fixture.vault, DEPOSIT);
+    let granted = issue_to_grantee(svm, fixture, Some(mint), recipients);
+    TokenGranted {
+        granted,
+        mint,
+        vault_ata,
+    }
+}
+
+/// Sends a `spend_sol` of `amount` to `destination` signed by the grantee.
+fn spend_sol(
+    svm: &mut LiteSVM,
+    granted: &Granted,
+    destination: &Pubkey,
+    amount: u64,
+) -> TransactionResult {
+    let ix = spend_sol_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        destination,
+        amount,
+    );
+    send(svm, &[ix], &granted.grantee, &[])
+}
+
+/// Sends a `spend_token` of `amount` to `destination` signed by the grantee.
+fn spend_token(
+    svm: &mut LiteSVM,
+    token: &TokenGranted,
+    destination: &Pubkey,
+    amount: u64,
+) -> TransactionResult {
+    let ix = spend_token_ix(
+        &token.granted.grantee.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &token.mint,
+        &token.vault_ata,
+        destination,
+        amount,
+    );
+    send(svm, &[ix], &token.granted.grantee, &[])
+}
+
+/// Returns the remaining cap of `grant`.
+fn remaining(svm: &LiteSVM, grant: &Pubkey) -> u64 {
+    fetch::<Grant>(svm, grant).remaining
+}
+
+#[test]
+fn grantee_spends_sol() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let destination = Pubkey::new_unique();
+
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("spend_sol failed");
+
+    assert_eq!(balance(&svm, &destination), PER_CALL_CAP);
+    assert_eq!(
+        balance(&svm, &granted.fixture.vault),
+        DEPOSIT - PER_CALL_CAP
+    );
+    assert_eq!(remaining(&svm, &granted.grant), CAP - PER_CALL_CAP);
+}
+
+#[test]
+fn separate_fee_payer_pays_for_grantee() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let payer = funded_keypair(&mut svm);
+    let destination = Pubkey::new_unique();
+    let grantee_balance = balance(&svm, &granted.grantee.pubkey());
+    let ix = spend_sol_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &destination,
+        PER_CALL_CAP,
+    );
+
+    send(&mut svm, &[ix], &payer, &[&granted.grantee]).expect("spend_sol failed");
+
+    assert_eq!(balance(&svm, &destination), PER_CALL_CAP);
+    assert_eq!(balance(&svm, &granted.grantee.pubkey()), grantee_balance);
+}
+
+#[test]
+fn spends_whole_sol_cap_over_several_calls() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let destination = Pubkey::new_unique();
+
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("first spend failed");
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("second spend failed");
+    spend_sol(&mut svm, &granted, &destination, CAP - 2 * PER_CALL_CAP).expect("last spend failed");
+
+    assert_eq!(balance(&svm, &destination), CAP);
+    assert_eq!(remaining(&svm, &granted.grant), 0);
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &destination, 1),
+        CustodyError::CapExceeded,
+    );
+}
+
+#[test]
+fn rejects_sol_amount_over_remaining() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let destination = Pubkey::new_unique();
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("first spend failed");
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("second spend failed");
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP),
+        CustodyError::CapExceeded,
+    );
+    assert_eq!(remaining(&svm, &granted.grant), CAP - 2 * PER_CALL_CAP);
+}
+
+#[test]
+fn rejects_zero_sol_amount() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), 0),
+        CustodyError::ZeroAmount,
+    );
+}
+
+#[test]
+fn rejects_sol_amount_over_per_call_cap() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP + 1),
+        CustodyError::PerCallCapExceeded,
+    );
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn rejects_stranger_spending_sol() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let stranger = funded_keypair(&mut svm);
+    let ix = spend_sol_ix(
+        &stranger.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &stranger.pubkey(),
+        PER_CALL_CAP,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[]),
+        CustodyError::NotGrantee,
+    );
+    assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+}
+
+#[test]
+fn rejects_device_spending_under_grant() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let device = &granted.fixture.second_device;
+    let ix = spend_sol_ix(
+        &device.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &device.pubkey(),
+        PER_CALL_CAP,
+    );
+
+    assert_custody_error(send(&mut svm, &[ix], device, &[]), CustodyError::NotGrantee);
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn spends_at_expiry() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let expires_at = fetch::<Grant>(&svm, &granted.grant).expires_at;
+    warp_to(&mut svm, expires_at);
+
+    spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP).expect("spend_sol failed");
+}
+
+#[test]
+fn rejects_expired_grant() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let expires_at = fetch::<Grant>(&svm, &granted.grant).expires_at;
+    warp_to(&mut svm, expires_at + 1);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP),
+        CustodyError::GrantExpired,
+    );
+}
+
+#[test]
+fn rejects_grant_after_revoke_all_grants() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let owner = &granted.fixture.owner;
+    let ix = revoke_all_grants_ix(&owner.pubkey(), &granted.fixture.address);
+    send(&mut svm, &[ix], owner, &[]).expect("revoke_all_grants failed");
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP),
+        CustodyError::GrantDead,
+    );
+}
+
+#[test]
+fn rejects_closed_grant() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let owner = &granted.fixture.owner;
+    let ix = close_grant_ix(&owner.pubkey(), &granted.fixture.address, &granted.grant);
+    send(&mut svm, &[ix], owner, &[]).expect("close_grant failed");
+
+    assert_anchor_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP),
+        ErrorCode::AccountNotInitialized,
+    );
+}
+
+#[test]
+fn rejects_grant_of_another_account() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let other = account_with_two_devices(&mut svm);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &other.vault, DEPOSIT);
+    let ix = spend_sol_ix(
+        &granted.grantee.pubkey(),
+        &other.address,
+        &granted.grant,
+        &granted.grantee.pubkey(),
+        PER_CALL_CAP,
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        ErrorCode::ConstraintHasOne,
+    );
+    assert_eq!(balance(&svm, &other.vault), DEPOSIT);
+}
+
+#[test]
+fn spends_sol_to_listed_recipient() {
+    let mut svm = setup();
+    let recipient = Pubkey::new_unique();
+    let granted = sol_grant(&mut svm, vec![Pubkey::new_unique(), recipient]);
+
+    spend_sol(&mut svm, &granted, &recipient, PER_CALL_CAP).expect("spend_sol failed");
+
+    assert_eq!(balance(&svm, &recipient), PER_CALL_CAP);
+}
+
+#[test]
+fn rejects_sol_recipient_not_listed() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![Pubkey::new_unique()]);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &Pubkey::new_unique(), PER_CALL_CAP),
+        CustodyError::RecipientNotAllowed,
+    );
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn rejects_token_grant_spent_as_sol() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &token.granted.fixture.vault, DEPOSIT);
+
+    assert_custody_error(
+        spend_sol(
+            &mut svm,
+            &token.granted,
+            &Pubkey::new_unique(),
+            PER_CALL_CAP,
+        ),
+        CustodyError::WrongAsset,
+    );
+}
+
+#[test]
+fn grantee_spends_tokens() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("spend_token failed");
+
+    assert_eq!(token_balance(&svm, &destination), PER_CALL_CAP);
+    assert_eq!(
+        token_balance(&svm, &token.vault_ata),
+        DEPOSIT - PER_CALL_CAP
+    );
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP - PER_CALL_CAP);
+}
+
+#[test]
+fn spends_whole_token_cap_over_several_calls() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("first spend failed");
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("second spend failed");
+    spend_token(&mut svm, &token, &destination, CAP - 2 * PER_CALL_CAP).expect("last spend failed");
+
+    assert_eq!(token_balance(&svm, &destination), CAP);
+    assert_eq!(remaining(&svm, &token.granted.grant), 0);
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, 1),
+        CustodyError::CapExceeded,
+    );
+}
+
+#[test]
+fn rejects_zero_token_amount() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, 0),
+        CustodyError::ZeroAmount,
+    );
+}
+
+#[test]
+fn rejects_token_amount_over_per_call_cap() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP + 1),
+        CustodyError::PerCallCapExceeded,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_stranger_spending_tokens() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let stranger = funded_keypair(&mut svm);
+    let destination = create_ata(&mut svm, &stranger, &token.mint, &stranger.pubkey());
+    let ix = spend_token_ix(
+        &stranger.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &token.mint,
+        &token.vault_ata,
+        &destination,
+        PER_CALL_CAP,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[]),
+        CustodyError::NotGrantee,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_expired_token_grant() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let expires_at = fetch::<Grant>(&svm, &token.granted.grant).expires_at;
+    warp_to(&mut svm, expires_at + 1);
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        CustodyError::GrantExpired,
+    );
+}
+
+#[test]
+fn rejects_token_grant_after_revoke_all_grants() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let ix = revoke_all_grants_ix(&owner.pubkey(), &token.granted.fixture.address);
+    send(&mut svm, &[ix], owner, &[]).expect("revoke_all_grants failed");
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        CustodyError::GrantDead,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_sol_grant_spent_as_tokens() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let (mint, vault_ata) = deposit_tokens(&mut svm, &granted.fixture.vault, DEPOSIT);
+    let destination = create_ata(
+        &mut svm,
+        &granted.fixture.owner,
+        &mint,
+        &Pubkey::new_unique(),
+    );
+    let ix = spend_token_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &mint,
+        &vault_ata,
+        &destination,
+        PER_CALL_CAP,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        CustodyError::WrongAsset,
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_token_grant_for_another_mint() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let vault = token.granted.fixture.vault;
+    let (other_mint, other_vault_ata) = deposit_tokens(&mut svm, &vault, DEPOSIT);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &other_mint, &Pubkey::new_unique());
+    let ix = spend_token_ix(
+        &token.granted.grantee.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &other_mint,
+        &other_vault_ata,
+        &destination,
+        PER_CALL_CAP,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &token.granted.grantee, &[]),
+        CustodyError::WrongAsset,
+    );
+    assert_eq!(token_balance(&svm, &other_vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_source_of_another_vault() {
+    let mut svm = setup();
+    let other = account_with_two_devices(&mut svm);
+    let (mint, other_vault_ata) = deposit_tokens(&mut svm, &other.vault, DEPOSIT);
+    let fixture = account_with_two_devices(&mut svm);
+    let granted = issue_to_grantee(&mut svm, fixture, Some(mint), vec![]);
+    let destination = create_ata(
+        &mut svm,
+        &granted.fixture.owner,
+        &mint,
+        &granted.grantee.pubkey(),
+    );
+    let ix = spend_token_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &mint,
+        &other_vault_ata,
+        &destination,
+        PER_CALL_CAP,
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        ErrorCode::ConstraintTokenOwner,
+    );
+    assert_eq!(token_balance(&svm, &other_vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_token_destination_of_another_mint() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let vault = token.granted.fixture.vault;
+    let (other_mint, _) = deposit_tokens(&mut svm, &vault, DEPOSIT);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &other_mint, &Pubkey::new_unique());
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        CustodyError::WrongMint,
+    );
+}
+
+#[test]
+fn spends_tokens_to_listed_recipient() {
+    let mut svm = setup();
+    let recipient = Pubkey::new_unique();
+    let token = token_grant(&mut svm, vec![recipient]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &recipient);
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("spend_token failed");
+
+    assert_eq!(token_balance(&svm, &destination), PER_CALL_CAP);
+}
+
+#[test]
+fn rejects_token_recipient_not_listed() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![Pubkey::new_unique()]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        CustodyError::RecipientNotAllowed,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+}

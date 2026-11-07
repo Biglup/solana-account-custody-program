@@ -3,7 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{ACCOUNT_SEED, MAX_DEVICES, VAULT_SEED},
+    constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::CustodyAccount,
 };
@@ -33,7 +33,7 @@ pub struct CreateAccount<'info> {
 ///
 /// The device list must hold 1 to 8 distinct keys and include the owner.
 pub fn handle_create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) -> Result<()> {
-    validate_devices(&devices)?;
+    CustodyAccount::validate_devices(&devices)?;
     require!(
         devices.contains(&ctx.accounts.owner.key()),
         CustodyError::OwnerNotDevice
@@ -51,21 +51,6 @@ pub fn handle_create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) 
         bump: ctx.bumps.account,
         vault_bump,
     });
-
-    Ok(())
-}
-
-/// Checks that `devices` holds 1 to 8 distinct keys.
-pub fn validate_devices(devices: &[Pubkey]) -> Result<()> {
-    require!(!devices.is_empty(), CustodyError::NoDevices);
-    require!(devices.len() <= MAX_DEVICES, CustodyError::TooManyDevices);
-
-    for (index, device) in devices.iter().enumerate() {
-        require!(
-            !devices[index + 1..].contains(device),
-            CustodyError::DuplicateDevice
-        );
-    }
 
     Ok(())
 }

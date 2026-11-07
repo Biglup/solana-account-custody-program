@@ -5,7 +5,7 @@ use anchor_lang::prelude::*;
 use crate::{
     constants::{ACCOUNT_SEED, GRANT_SEED, MAX_RECIPIENTS},
     errors::CustodyError,
-    state::{CustodyAccount, Grant},
+    state::{is_distinct, CustodyAccount, Grant},
 };
 
 /// Terms of a new grant.
@@ -56,11 +56,11 @@ pub struct IssueGrant<'info> {
 
 /// Creates the grant under the current generation with its full cap remaining.
 ///
-/// Both caps must be greater than zero, the expiry must be in the future and
-/// the recipient list can hold at most [`MAX_RECIPIENTS`] keys.
+/// The per call cap must be greater than zero and at most the cap, the expiry
+/// in the future and the recipients at most [`MAX_RECIPIENTS`] distinct keys.
 pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
     require!(
-        params.per_call_cap > 0 && params.cap > 0,
+        params.per_call_cap > 0 && params.per_call_cap <= params.cap,
         CustodyError::InvalidCap
     );
     require!(
@@ -70,6 +70,10 @@ pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) ->
     require!(
         params.recipients.len() <= MAX_RECIPIENTS,
         CustodyError::TooManyRecipients
+    );
+    require!(
+        is_distinct(&params.recipients),
+        CustodyError::DuplicateRecipient
     );
 
     let account = &mut ctx.accounts.account;

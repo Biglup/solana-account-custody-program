@@ -86,8 +86,8 @@ closes it and issues a new one.
 | Bound | Value |
 | --- | --- |
 | Devices per account | 1 to 8, no duplicates |
-| Recipients per grant | 0 to 8. An empty list allows any recipient |
-| Per call cap and cap at issue | Greater than zero |
+| Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
+| Per call cap and cap at issue | Greater than zero. The per call cap must not exceed the cap |
 | Expiry at issue | Later than the current unix timestamp |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |
 | Spend time | At or before the expiry |

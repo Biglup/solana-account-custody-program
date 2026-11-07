@@ -33,8 +33,8 @@ fn issues_grant_with_every_field() {
     let params = IssueGrantParams {
         grantee: Pubkey::new_unique(),
         mint: Some(Pubkey::new_unique()),
-        per_call_cap: 250,
-        cap: 100,
+        per_call_cap: 100,
+        cap: 250,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![Pubkey::new_unique(), Pubkey::new_unique()],
     };
@@ -208,6 +208,43 @@ fn rejects_zero_cap() {
 }
 
 #[test]
+fn rejects_per_call_cap_over_cap() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        per_call_cap: 1_001,
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::InvalidCap,
+    );
+}
+
+#[test]
+fn issues_grant_with_per_call_cap_equal_to_cap() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        per_call_cap: 1_000,
+        ..sol_params(&svm)
+    };
+
+    let address = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+
+    let grant: Grant = fetch(&svm, &address);
+    assert_eq!(grant.per_call_cap, grant.remaining);
+}
+
+#[test]
 fn rejects_expiry_not_in_future() {
     let mut svm = setup();
     let fixture = account_with_two_devices(&mut svm);
@@ -249,6 +286,30 @@ fn rejects_too_many_recipients() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         CustodyError::TooManyRecipients,
     );
+}
+
+#[test]
+fn rejects_duplicate_recipients() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let recipient = Pubkey::new_unique();
+    let params = IssueGrantParams {
+        recipients: vec![recipient, Pubkey::new_unique(), recipient],
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::DuplicateRecipient,
+    );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 
 #[test]

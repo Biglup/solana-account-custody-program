@@ -546,6 +546,80 @@ fn attack_missing_signer_device_on_issue_grant() {
     assert!(svm.get_account(&grant_pda(&victim.address, 0).0).is_none());
 }
 
+/// Listing a device without its signature cannot withdraw tokens from the vault.
+#[test]
+fn attack_missing_signer_device_on_withdraw_token() {
+    let mut svm = setup();
+    let victim = account_with_two_devices(&mut svm);
+    let attacker = funded_keypair(&mut svm);
+    let (mint, vault_ata) = deposit_tokens(&mut svm, &victim.vault, DEPOSIT);
+    let destination = create_ata(&mut svm, &attacker, &mint, &attacker.pubkey());
+    let ix = withdraw_token_ix(
+        &victim.owner.pubkey(),
+        &victim.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        DEPOSIT,
+    );
+
+    assert_anchor_error(
+        send(
+            &mut svm,
+            &[without_signer(ix, &victim.owner.pubkey())],
+            &attacker,
+            &[],
+        ),
+        ErrorCode::AccountNotSigner,
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+}
+
+/// Listing a device without its signature cannot close a grant.
+#[test]
+fn attack_missing_signer_device_on_close_grant() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm);
+    let attacker = funded_keypair(&mut svm);
+    let ix = close_grant_ix(
+        &granted.fixture.owner.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+    );
+
+    assert_anchor_error(
+        send(
+            &mut svm,
+            &[without_signer(ix, &granted.fixture.owner.pubkey())],
+            &attacker,
+            &[],
+        ),
+        ErrorCode::AccountNotSigner,
+    );
+    assert!(svm.get_account(&granted.grant).is_some());
+}
+
+/// Listing a device without its signature cannot revoke every grant.
+#[test]
+fn attack_missing_signer_device_on_revoke_all_grants() {
+    let mut svm = setup();
+    let victim = account_with_two_devices(&mut svm);
+    let attacker = funded_keypair(&mut svm);
+    let ix = revoke_all_grants_ix(&victim.owner.pubkey(), &victim.address);
+
+    assert_anchor_error(
+        send(
+            &mut svm,
+            &[without_signer(ix, &victim.owner.pubkey())],
+            &attacker,
+            &[],
+        ),
+        ErrorCode::AccountNotSigner,
+    );
+    let account: CustodyAccount = fetch(&svm, &victim.address);
+    assert_eq!(account.generation, 0);
+}
+
 /// Listing the grantee without its signature cannot spend SOL under the grant.
 #[test]
 fn attack_missing_signer_grantee_on_spend_sol() {

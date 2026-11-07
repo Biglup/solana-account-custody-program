@@ -83,6 +83,11 @@ fn amounts() -> impl Strategy<Value = Vec<u64>> {
     prop::collection::vec(prop_oneof![0..=1_200u64, any::<u64>()], 1..32)
 }
 
+/// A per call cap and a cap that `issue_grant` accepts.
+fn issuable_caps() -> impl Strategy<Value = (u64, u64)> {
+    (1..=1_000u64).prop_flat_map(|per_call_cap| (Just(per_call_cap), per_call_cap..=3_000))
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -130,8 +135,7 @@ proptest! {
     /// allow, and the vault and remaining cap move by the accepted total.
     #[test]
     fn spend_sol_sequence_follows_rules(
-        per_call_cap in 1..=1_000u64,
-        cap in 1..=3_000u64,
+        (per_call_cap, cap) in issuable_caps(),
         amounts in prop::collection::vec(0..=1_200u64, 1..8),
     ) {
         let mut svm = setup();

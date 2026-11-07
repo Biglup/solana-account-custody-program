@@ -47,8 +47,8 @@ pub enum CustodyError {
     /// The recipient list has more entries than allowed.
     #[msg("Too many recipients")]
     TooManyRecipients,
-    /// A grant cap is zero.
-    #[msg("Caps must be greater than zero")]
+    /// A grant cap is zero, or the per call cap exceeds the cap.
+    #[msg("Caps must be greater than zero and the per call cap at most the cap")]
     InvalidCap,
     /// The grant expiry is not in the future.
     #[msg("Expiry must be in the future")]
@@ -59,4 +59,7 @@ pub enum CustodyError {
     /// An arithmetic operation overflowed.
     #[msg("Arithmetic overflow")]
     Overflow,
+    /// The recipient list contains the same key twice.
+    #[msg("Duplicate recipient")]
+    DuplicateRecipient,
 }

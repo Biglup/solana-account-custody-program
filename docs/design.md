@@ -56,7 +56,7 @@ checks it against the account's vault seeds and stored vault bump.
 | `set_devices` | Device | Signer is a device; 1 to 8 distinct devices | Replaces the device list |
 | `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
 | `withdraw_token` | Device | Signer is a device; source is the vault's associated token account for the mint; destination has the same mint | Transfers tokens to the destination |
-| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; expiry in the future; at most 8 recipients | Creates the grant under the current generation and raises `next_grant_id` |
+| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients | Creates the grant under the current generation and raises `next_grant_id` |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |

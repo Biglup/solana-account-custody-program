@@ -1,0 +1,150 @@
+//! Tests for creating an account.
+
+mod common;
+
+use account_custody::{CustodyAccount, CustodyError, MAX_DEVICES};
+use anchor_lang::prelude::Pubkey;
+use common::*;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn creates_account_paid_by_owner() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let second_device = Pubkey::new_unique();
+    let devices = vec![owner.pubkey(), second_device];
+
+    let address = create_account(&mut svm, &owner, devices.clone());
+
+    let account: CustodyAccount = fetch(&svm, &address);
+    let (_, bump) = Pubkey::find_program_address(
+        &[account_custody::ACCOUNT_SEED, owner.pubkey().as_ref()],
+        &account_custody::ID,
+    );
+    let (_, vault_bump) = Pubkey::find_program_address(
+        &[account_custody::VAULT_SEED, address.as_ref()],
+        &account_custody::ID,
+    );
+    assert_eq!(account.owner, owner.pubkey());
+    assert_eq!(account.devices, devices);
+    assert_eq!(account.generation, 0);
+    assert_eq!(account.next_grant_id, 0);
+    assert_eq!(account.bump, bump);
+    assert_eq!(account.vault_bump, vault_bump);
+}
+
+#[test]
+fn creates_account_paid_by_separate_payer() {
+    let mut svm = setup();
+    let owner = Keypair::new();
+    let payer = funded_keypair(&mut svm);
+    let ix = create_account_ix(&owner.pubkey(), &payer.pubkey(), vec![owner.pubkey()]);
+
+    send(&mut svm, &[ix], &payer, &[&owner]).expect("create_account failed");
+
+    let account: CustodyAccount = fetch(&svm, &account_pda(&owner.pubkey()));
+    assert_eq!(account.owner, owner.pubkey());
+    assert_eq!(account.devices, vec![owner.pubkey()]);
+    assert_eq!(balance(&svm, &owner.pubkey()), 0);
+}
+
+#[test]
+fn accepts_max_devices() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let mut devices = vec![owner.pubkey()];
+    devices.extend((1..MAX_DEVICES).map(|_| Pubkey::new_unique()));
+
+    let address = create_account(&mut svm, &owner, devices.clone());
+
+    let account: CustodyAccount = fetch(&svm, &address);
+    assert_eq!(account.devices, devices);
+}
+
+#[test]
+fn rejects_empty_devices() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), vec![]);
+
+    assert_custody_error(send(&mut svm, &[ix], &owner, &[]), CustodyError::NoDevices);
+}
+
+#[test]
+fn rejects_too_many_devices() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let mut devices = vec![owner.pubkey()];
+    devices.extend((0..MAX_DEVICES).map(|_| Pubkey::new_unique()));
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &owner, &[]),
+        CustodyError::TooManyDevices,
+    );
+}
+
+#[test]
+fn rejects_duplicate_devices() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let device = Pubkey::new_unique();
+    let devices = vec![owner.pubkey(), device, device];
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &owner, &[]),
+        CustodyError::DuplicateDevice,
+    );
+}
+
+#[test]
+fn rejects_owner_not_among_devices() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), vec![Pubkey::new_unique()]);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &owner, &[]),
+        CustodyError::OwnerNotDevice,
+    );
+}
+
+#[test]
+fn rejects_second_account_for_same_owner() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    create_account(&mut svm, &owner, vec![owner.pubkey()]);
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), vec![owner.pubkey()]);
+
+    assert!(send(&mut svm, &[ix], &owner, &[]).is_err());
+}
+
+#[test]
+fn vault_receives_plain_sol_deposit() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let address = create_account(&mut svm, &owner, vec![owner.pubkey()]);
+    let vault = vault_pda(&address);
+    let depositor = funded_keypair(&mut svm);
+
+    transfer_sol(&mut svm, &depositor, &vault, 1_000_000_000);
+
+    assert_eq!(balance(&svm, &vault), 1_000_000_000);
+}
+
+#[test]
+fn vault_receives_plain_token_deposit() {
+    let mut svm = setup();
+    let owner = funded_keypair(&mut svm);
+    let address = create_account(&mut svm, &owner, vec![owner.pubkey()]);
+    let vault = vault_pda(&address);
+    let depositor = funded_keypair(&mut svm);
+    let mint = create_mint(&mut svm, &depositor, &depositor.pubkey(), 6);
+    let vault_ata = create_ata(&mut svm, &depositor, &mint, &vault);
+
+    mint_to(&mut svm, &depositor, &mint, &depositor, &vault_ata, 500);
+
+    assert_eq!(token_balance(&svm, &vault_ata), 500);
+}

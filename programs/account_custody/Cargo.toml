@@ -1,0 +1,37 @@
+[package]
+name = "account_custody"
+version = "0.1.0"
+description = "Smart accounts with device keys and bounded agent grants"
+license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "account_custody"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+anchor-lang = { version = "1.2.2", default-features = false, features = ["solana-v4"] }
+
+[dev-dependencies]
+litesvm = "0.18"
+litesvm-token = "0.18"
+solana-clock = "3.2"
+solana-keypair = "3.1"
+solana-signer = "3.0"
+solana-system-interface = { version = "3.2", features = ["bincode"] }
+solana-transaction = "4.1"
+solana-transaction-error = "3.4"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

@@ -17,7 +17,7 @@ why calls are signed by grant vaults in
 | `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `generation`, `next_grant_id`, its bump and the vault bump |
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
 | `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, `programs`, its bump |
-| Vault token account | SPL Token associated token account | The tokens of one mint |
+| Vault token account | Associated token account of SPL Token or Token-2022 | The tokens of one mint |
 | Grant vault | System account with no data, one per grant id | What a call grant can use. It signs the grant's calls and is the authority of its own token accounts |
 | Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices, received in calls or sent by anyone |
 
@@ -41,7 +41,7 @@ Every program address is a PDA of the program. The seed prefixes are in
 | `CustodyAccount` | `"account"`, owner key |
 | Vault | `"vault"`, `CustodyAccount` key |
 | `Grant` | `"grant"`, `CustodyAccount` key, grant id as a little endian `u64` |
-| Vault token account | Associated token account of the vault for the mint |
+| Vault token account | Associated token account of the vault for the mint and its token program |
 | Grant vault | `"grant_vault"`, `CustodyAccount` key, grant id as a little endian `u64` |
 
 The owner key fixes the account address, so one key creates at most one
@@ -68,15 +68,15 @@ checks it against the account's vault seeds and stored vault bump.
 | `create_account` | Owner, payer | 1 to 8 distinct devices; the owner is among them; no account yet at the owner's address | Creates the account at generation 0 and grant id 0 |
 | `set_devices` | Device | Signer is a device; 1 to 8 distinct devices | Replaces the device list |
 | `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
-| `withdraw_token` | Device | Signer is a device; source is the vault's associated token account for the mint; destination has the same mint | Transfers tokens to the destination |
+| `withdraw_token` | Device | Signer is a device; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
 | `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation and raises `next_grant_id` |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
-| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; source is the vault's associated token account for the mint; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
+| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
 | `call_with_grant` | Grantee | See [Calls](#calls) | Calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
-| `fund_grant` | Device, payer | Signer is a device; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; source is the vault's associated token account for the mint; destination is the grant vault's associated token account for the mint, created by the payer if missing | Transfers tokens from the vault to the grant vault |
-| `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; source is a token account of the mint owned by the grant vault; destination is the vault's associated token account for the mint | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
+| `fund_grant` | Device, payer | Signer is a device; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
+| `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
 | `device_call` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
 
 `issue_grant` checks the program list after the recipients, in this
@@ -109,11 +109,14 @@ checked arithmetic and fail with `Overflow`.
 
 Outside `call_with_grant` and `device_call`, the only programs the
 program calls are the system program, to create accounts and transfer
-SOL, the SPL Token program, for `transfer_checked` and `close_account`,
-and the associated token account program, to create a grant vault token
-account. Anchor checks every one of these program ids. The vault signs
-only transfers. A grant vault signs only `sweep_grant_vault` transfers
-and closes, and the calls.
+SOL, the mint's token program, SPL Token or Token-2022, for
+`transfer_checked` and `close_account`, and the associated token account
+program, to create a grant vault token account. Anchor checks every one
+of these program ids. A Token-2022 mint's transfer hook program is
+called by Token-2022, not by this program; see
+[Token programs](#token-programs). The vault signs only transfers. A
+grant vault signs only `sweep_grant_vault` transfers and closes, and the
+calls.
 
 ## Calls
 
@@ -186,16 +189,62 @@ A device moves tokens of the grant's mint into the grant vault with
 `sweep_grant_vault` takes a grant id, not a grant, so it works on a live,
 dead or closed grant's grant vault. It moves one mint at a time and
 closes that token account, and moves any lamports of the grant vault to
-the vault. `fund_grant` and `sweep_grant_vault` handle SPL Token only.
-`sweep_grant_vault` needs a grant vault token account to close, and
-needs the vault's associated token account for the mint to exist; it
-does not create it. Anything else a grant vault holds, such as
-lamports when it has no token account left, a position in another
-program or a Token-2022 balance, a device moves with `device_call`.
+the vault. `fund_grant` and `sweep_grant_vault` handle SPL Token and
+Token-2022. `sweep_grant_vault` needs a grant vault token account to
+close, and needs the vault's associated token account for the mint to
+exist; it does not create it. Anything else a grant vault holds, such
+as lamports when it has no token account left or a position in another
+program, a device moves with `device_call`.
 
 Anyone can send tokens or lamports to a grant vault. Tokens of the
 grant's mint sent there can be used by its agent as if a device had
 funded them.
+
+## Token programs
+
+`withdraw_token`, `spend_token`, `fund_grant` and `sweep_grant_vault`
+take the token program as an interface account that must be SPL Token
+or Token-2022, and the mint and token accounts as accounts of either
+program. The vault token account is the associated token account of the
+vault for the mint under that token program. Every transfer is a
+`transfer_checked` with the mint's decimals, the helper in
+[vault.rs](../programs/account_custody/src/vault.rs).
+
+A Token-2022 mint with a transfer fee withholds the fee from what the
+destination receives. The amount passed to `transfer_checked` is what
+leaves the vault or grant vault, and that amount counts against the
+caps: a spend of 100 tokens of a mint with a 1% fee lowers `remaining`
+by 100 and pays the recipient 99. A call measures the net outflow from
+the grant vault token accounts, so a fee paid in a call counts the same
+way. The fee withheld in a grant vault token account after `fund_grant`
+blocks its close: `sweep_grant_vault` fails with Token-2022's
+`AccountHasWithheldTransferFees` until anyone moves the withheld fees to
+the mint with Token-2022 `HarvestWithheldTokensToMint`, which needs no
+signer.
+
+A Token-2022 mint with a transfer hook names a hook program that
+Token-2022 calls on every transfer, with the extra accounts listed in
+the hook's validation account for the mint. The caller passes the hook
+program, the validation account and those extra accounts as the
+remaining accounts of the instruction. The program reads the hook
+program from the mint and, with the transfer hook interface's
+`add_extra_accounts_for_execute_cpi`, adds the accounts the validation
+account lists, the validation account and the hook program to its
+`transfer_checked`. Token-2022 then calls the hook. The hook receives
+the vault or grant vault as a read only non signer, and every extra
+account as a non signer, so it never holds their signature. A hook that
+fails, or a missing hook account, makes the whole instruction fail and
+changes nothing, the grant's `remaining` included. A mint without a hook
+ignores the remaining accounts.
+
+`call_with_grant` already reads grant vault token accounts of both token
+programs, with their extensions, as listed in [Calls](#calls).
+
+What the program cannot remove: a Token-2022 mint's permanent delegate
+can move the vault's and grant vaults' tokens, and a mint's freeze
+authority can freeze their token accounts, whatever the grants say.
+Confidential transfers are not supported; the program only moves public
+balances.
 
 ## Grant validation
 
@@ -247,6 +296,5 @@ What is dropped, and why:
   input to an agent spend of the same UTxO. A Solana transaction writes
   to accounts instead of consuming UTxOs, so none are needed.
 
-The program leaves out Token-2022 mints for transfers, funding and
-sweeps, passkey (secp256r1) devices, staking and in-place grant
-renewal.
+The program leaves out confidential transfers, passkey (secp256r1)
+devices, staking and in-place grant renewal.

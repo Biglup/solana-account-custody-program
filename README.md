@@ -10,13 +10,13 @@ device keys control, with bounded, revocable grants for agents.
 
 The program is the Solana counterpart of the
 [Cardano account custody contract](https://github.com/Biglup/cardano-account-custody-contract).
-Each user gets one account and one vault. Anyone can deposit SOL or SPL
-tokens to the vault. The vault address never changes while the user adds
-and removes devices.
+Each user gets one account and one vault. Anyone can deposit SOL or
+tokens of SPL Token or Token-2022 to the vault. The vault address never
+changes while the user adds and removes devices.
 
 Any device has full authority over the account. An agent holds a grant:
-a permission for one grantee key to move one asset, SOL or one SPL mint,
-out of the vault. A grant is bounded by a per call cap, a remaining cap,
+a permission for one grantee key to move one asset, SOL or one token
+mint, out of the vault. A grant is bounded by a per call cap, a remaining cap,
 an expiry and a recipient list. The program checks the grant on every
 spend. Any device can close one grant, or revoke every grant at once.
 
@@ -43,7 +43,7 @@ everything its grant vault holds, including positions it owns.
 - **Payer.** Pays the rent of a new account, grant or grant vault token
   account. It may differ from the owner or the device, and gains no
   authority.
-- **Anyone.** Deposits SOL or SPL tokens to the vault and reads an
+- **Anyone.** Deposits SOL or tokens to the vault and reads an
   account's state and grants.
 
 ## Accounts
@@ -71,7 +71,7 @@ flowchart LR
     grantee["Grantee key"]
     account["CustodyAccount<br/>owner, devices, generation"]
     vault["Vault<br/>SOL, authority of token accounts"]
-    ata["Vault token accounts<br/>one per SPL mint"]
+    ata["Vault token accounts<br/>one per mint"]
     grant["Grant<br/>grantee, asset, caps, expiry, recipients, programs"]
     grantVault["Grant vault<br/>signer of calls, authority of its token accounts"]
     owner -- "seeds" --> account
@@ -112,6 +112,19 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 
 Errors are listed in the `CustodyError` enum in
 [errors.rs](programs/account_custody/src/errors.rs).
+
+## Tokens
+
+Every token instruction takes the mint's token program, SPL Token or
+Token-2022, and works on the associated token accounts of that program.
+For a Token-2022 mint with a transfer fee, the caps count the amount that
+leaves the vault, and the recipient receives that amount less the fee.
+For a mint with a transfer hook, the caller passes the hook program, its
+validation account and the extra accounts it lists as remaining
+accounts, and the hook runs on every transfer. A mint's permanent
+delegate or freeze authority can move or freeze the vault's tokens
+whatever the grants say. Confidential transfers are not supported. The
+details are in [Design](docs/design.md#token-programs).
 
 ## Bounds
 

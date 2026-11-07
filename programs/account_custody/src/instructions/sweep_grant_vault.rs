@@ -1,7 +1,7 @@
 //! Moves the funds of a grant vault back to its account vault.
 
 use anchor_lang::prelude::*;
-use anchor_spl::token::{Mint, Token, TokenAccount};
+use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::{
     constants::{ACCOUNT_SEED, GRANT_VAULT_SEED, VAULT_SEED},
@@ -11,6 +11,9 @@ use crate::{
 };
 
 /// Accounts of the `sweep_grant_vault` instruction.
+///
+/// For a mint with a transfer hook, the remaining accounts hold the hook
+/// program, its validation account and the extra accounts it lists.
 #[derive(Accounts)]
 #[instruction(grant_id: u64)]
 pub struct SweepGrantVault<'info> {
@@ -38,23 +41,26 @@ pub struct SweepGrantVault<'info> {
     )]
     pub grant_vault: SystemAccount<'info>,
     /// Mint of the swept tokens.
-    pub mint: Account<'info, Mint>,
+    pub mint: InterfaceAccount<'info, Mint>,
     /// Token account of the grant vault for the mint, emptied and closed.
     #[account(
         mut,
         token::mint = mint,
-        token::authority = grant_vault
+        token::authority = grant_vault,
+        token::token_program = token_program
     )]
-    pub source: Account<'info, TokenAccount>,
+    pub source: InterfaceAccount<'info, TokenAccount>,
     /// Associated token account of the vault for the mint.
     #[account(
         mut,
         associated_token::mint = mint,
-        associated_token::authority = vault
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
     )]
-    pub destination: Account<'info, TokenAccount>,
-    /// SPL Token program, used for the transfer and the close.
-    pub token_program: Program<'info, Token>,
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    /// SPL Token or Token-2022, the token program of the mint, used for the
+    /// transfer and the close.
+    pub token_program: Interface<'info, TokenInterface>,
     /// System program, used for the lamport transfer.
     pub system_program: Program<'info, System>,
 }
@@ -63,21 +69,30 @@ pub struct SweepGrantVault<'info> {
 /// vault token account, closes the grant vault token account with its rent
 /// going to the vault, then transfers every lamport of the grant vault to
 /// the vault.
-pub fn handle_sweep_grant_vault(ctx: Context<SweepGrantVault>, grant_id: u64) -> Result<()> {
+///
+/// For a mint with a transfer fee, the vault receives the balance less the
+/// fee, and the close fails while the source holds withheld fees.
+pub fn handle_sweep_grant_vault<'info>(
+    ctx: Context<'info, SweepGrantVault<'info>>,
+    grant_id: u64,
+) -> Result<()> {
     let accounts = &ctx.accounts;
     let account_key = accounts.account.key();
     let id = grant_id.to_le_bytes();
     let seeds = grant_vault_seeds(&account_key, &id, &ctx.bumps.grant_vault);
 
     transfer_tokens(
+        &accounts.token_program,
         &accounts.mint,
         &accounts.source,
         &accounts.destination,
         &accounts.grant_vault,
         &seeds,
+        ctx.remaining_accounts,
         accounts.source.amount,
     )?;
     close_token_account(
+        &accounts.token_program,
         &accounts.source,
         &accounts.vault,
         &accounts.grant_vault,

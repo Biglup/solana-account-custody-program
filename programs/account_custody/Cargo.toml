@@ -24,6 +24,7 @@ custom-panic = []
 anchor-lang = { version = "1.2.2", default-features = false, features = ["init-if-needed", "solana-v4"] }
 anchor-spl = { version = "1.2.2", default-features = false, features = ["associated_token", "token", "token_2022", "solana-v4"] }
 solana-sdk-ids = "3.1.0"
+spl-transfer-hook-interface = "2.1.0"
 
 [dev-dependencies]
 litesvm = "0.18"
@@ -36,6 +37,7 @@ solana-system-interface = { version = "3.2", features = ["bincode"] }
 solana-transaction = "4.1"
 solana-transaction-error = "3.4"
 test_dex = { path = "../test_dex", features = ["no-entrypoint"] }
+test_hook = { path = "../test_hook", features = ["no-entrypoint"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

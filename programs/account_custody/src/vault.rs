@@ -2,8 +2,16 @@
 
 use std::slice;
 
-use anchor_lang::{prelude::*, system_program};
-use anchor_spl::token::{self, CloseAccount, Mint, Token, TokenAccount};
+use anchor_lang::{prelude::*, solana_program::program::invoke_signed, system_program};
+use anchor_spl::{
+    token_2022::spl_token_2022::{
+        extension::{transfer_hook, StateWithExtensions},
+        instruction::transfer_checked,
+        state::Mint as MintState,
+    },
+    token_interface::{self, CloseAccount, Mint, TokenAccount, TokenInterface},
+};
+use spl_transfer_hook_interface::onchain::add_extra_accounts_for_execute_cpi;
 
 use crate::constants::{GRANT_VAULT_SEED, VAULT_SEED};
 
@@ -40,31 +48,67 @@ pub fn transfer_sol<'info>(
     system_program::transfer(cpi, amount)
 }
 
-/// Transfers `amount` tokens from `source` to `destination`, authorized by
-/// `authority`, a vault or grant vault signed for with `seeds`.
+/// Transfers `amount` tokens from `source` to `destination` with
+/// `transfer_checked` of `token_program`, authorized by `authority`, a vault
+/// or grant vault signed for with `seeds`.
+///
+/// When the mint has a transfer hook, the hook program, its validation
+/// account and the extra accounts it lists are taken from `extra_accounts`
+/// and passed on, so the token program can invoke the hook. A mint with a
+/// transfer fee withholds the fee from what `destination` receives.
+#[allow(clippy::too_many_arguments)]
 pub fn transfer_tokens<'info>(
-    mint: &Account<'info, Mint>,
-    source: &Account<'info, TokenAccount>,
-    destination: &Account<'info, TokenAccount>,
+    token_program: &Interface<'info, TokenInterface>,
+    mint: &InterfaceAccount<'info, Mint>,
+    source: &InterfaceAccount<'info, TokenAccount>,
+    destination: &InterfaceAccount<'info, TokenAccount>,
     authority: &SystemAccount<'info>,
     seeds: &[&[u8]],
+    extra_accounts: &[AccountInfo<'info>],
     amount: u64,
 ) -> Result<()> {
-    let accounts = token::TransferChecked {
-        from: source.to_account_info(),
-        mint: mint.to_account_info(),
-        to: destination.to_account_info(),
-        authority: authority.to_account_info(),
-    };
-    let signer = [seeds];
-    let cpi = CpiContext::new_with_signer(Token::id(), accounts, &signer);
-    token::transfer_checked(cpi, amount, mint.decimals)
+    let source = source.to_account_info();
+    let mint_info = mint.to_account_info();
+    let destination = destination.to_account_info();
+    let authority = authority.to_account_info();
+    let mut ix = transfer_checked(
+        &token_program.key(),
+        source.key,
+        mint_info.key,
+        destination.key,
+        authority.key,
+        &[],
+        amount,
+        mint.decimals,
+    )?;
+    let mut infos = vec![
+        source.clone(),
+        mint_info.clone(),
+        destination.clone(),
+        authority.clone(),
+    ];
+    if let Some(hook) = transfer_hook_program(&mint_info)? {
+        add_extra_accounts_for_execute_cpi(
+            &mut ix,
+            &mut infos,
+            &hook,
+            source,
+            mint_info,
+            destination,
+            authority,
+            amount,
+            extra_accounts,
+        )?;
+    }
+    invoke_signed(&ix, &infos, &[seeds]).map_err(Into::into)
 }
 
-/// Closes the empty token account `account`, owned by `authority`, a vault
-/// or grant vault signed for with `seeds`, and moves its rent to `destination`.
+/// Closes the empty token account `account` of `token_program`, owned by
+/// `authority`, a vault or grant vault signed for with `seeds`, and moves
+/// its rent to `destination`.
 pub fn close_token_account<'info>(
-    account: &Account<'info, TokenAccount>,
+    token_program: &Interface<'info, TokenInterface>,
+    account: &InterfaceAccount<'info, TokenAccount>,
     destination: &SystemAccount<'info>,
     authority: &SystemAccount<'info>,
     seeds: &[&[u8]],
@@ -75,6 +119,13 @@ pub fn close_token_account<'info>(
         authority: authority.to_account_info(),
     };
     let signer = [seeds];
-    let cpi = CpiContext::new_with_signer(Token::id(), accounts, &signer);
-    token::close_account(cpi)
+    let cpi = CpiContext::new_with_signer(token_program.key(), accounts, &signer);
+    token_interface::close_account(cpi)
+}
+
+/// Returns the transfer hook program of `mint`, or `None` when it has none.
+fn transfer_hook_program(mint: &AccountInfo) -> Result<Option<Pubkey>> {
+    let data = mint.try_borrow_data()?;
+    let state = StateWithExtensions::<MintState>::unpack(&data)?;
+    Ok(transfer_hook::get_program_id(&state))
 }

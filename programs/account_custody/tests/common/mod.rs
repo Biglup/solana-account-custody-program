@@ -11,26 +11,29 @@ use account_custody::{
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
     prelude::Pubkey,
-    solana_program::{
-        instruction::{error::InstructionError, AccountMeta, Instruction},
-        program_pack::Pack,
-    },
+    solana_program::instruction::{error::InstructionError, AccountMeta, Instruction},
     system_program, AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas,
 };
 use anchor_spl::{
-    associated_token::{get_associated_token_address, ID as ASSOCIATED_TOKEN_PROGRAM_ID},
-    token_2022::{
-        spl_token_2022::instruction as token_2022_instruction, ID as TOKEN_2022_PROGRAM_ID,
+    associated_token::{
+        get_associated_token_address_with_program_id, ID as ASSOCIATED_TOKEN_PROGRAM_ID,
+    },
+    token_2022::spl_token_2022::{
+        error::TokenError as Token2022Error,
+        extension::{
+            transfer_fee::instruction::{
+                harvest_withheld_tokens_to_mint, initialize_transfer_fee_config,
+            },
+            transfer_hook, ExtensionType,
+        },
+        instruction::{self as token_instruction, initialize_mint2},
+        state::Mint as Mint2022,
     },
 };
 use litesvm::{types::TransactionResult, LiteSVM};
 use litesvm_token::{
     get_spl_account,
-    spl_token::{
-        error::TokenError,
-        state::{Account as TokenAccount, Mint},
-        ID as TOKEN_PROGRAM_ID,
-    },
+    spl_token::{error::TokenError, state::Account as TokenAccount},
 };
 use solana_clock::Clock;
 use solana_keypair::Keypair;
@@ -38,7 +41,13 @@ use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
+use spl_transfer_hook_interface::error::TransferHookError;
 use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED, POSITION_SEED};
+use test_hook::{Counter, HookError, COUNTER_SEED, EXTRA_ACCOUNT_METAS_SEED, ID as TEST_HOOK_ID};
+
+pub use anchor_spl::token_2022::ID as TOKEN_2022_PROGRAM_ID;
+pub use litesvm_token::spl_token::ID as TOKEN_PROGRAM_ID;
+pub use test_hook::HookMode;
 
 /// Lamports given to every funded test keypair.
 pub const FUNDED_LAMPORTS: u64 = 10_000_000_000;
@@ -53,6 +62,12 @@ const PROGRAM_PATH: &str = concat!(
 const TEST_DEX_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../target/deploy/test_dex.so"
+);
+
+/// Path of the test transfer hook binary produced by `anchor build`.
+const TEST_HOOK_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../target/deploy/test_hook.so"
 );
 
 /// Tokens of the output mint the test exchange pool starts with.
@@ -72,6 +87,15 @@ pub fn setup_with_test_dex() -> LiteSVM {
     let mut svm = setup();
     svm.add_program_from_file(TEST_DEX_ID, TEST_DEX_PATH)
         .expect("test_dex binary missing, run anchor build first");
+    svm
+}
+
+/// Returns a LiteSVM instance with the account custody program and the
+/// test transfer hook loaded.
+pub fn setup_with_test_hook() -> LiteSVM {
+    let mut svm = setup();
+    svm.add_program_from_file(TEST_HOOK_ID, TEST_HOOK_PATH)
+        .expect("test_hook binary missing, run anchor build first");
     svm
 }
 
@@ -215,13 +239,14 @@ pub fn withdraw_sol_ix(
     )
 }
 
-/// Builds a `withdraw_token` instruction signed by `device`.
+/// Builds a `withdraw_token` instruction of `token_program` tokens signed by `device`.
 pub fn withdraw_token_ix(
     device: &Pubkey,
     account: &Pubkey,
     mint: &Pubkey,
     source: &Pubkey,
     destination: &Pubkey,
+    token_program: &Pubkey,
     amount: u64,
 ) -> Instruction {
     program_ix(
@@ -232,7 +257,7 @@ pub fn withdraw_token_ix(
             mint: *mint,
             source: *source,
             destination: *destination,
-            token_program: TOKEN_PROGRAM_ID,
+            token_program: *token_program,
         },
         instruction::WithdrawToken { amount },
     )
@@ -305,7 +330,9 @@ pub fn spend_sol_ix(
     )
 }
 
-/// Builds a `spend_token` instruction under `grant`, signed by `grantee`.
+/// Builds a `spend_token` instruction of `token_program` tokens under
+/// `grant`, signed by `grantee`.
+#[allow(clippy::too_many_arguments)]
 pub fn spend_token_ix(
     grantee: &Pubkey,
     account: &Pubkey,
@@ -313,6 +340,7 @@ pub fn spend_token_ix(
     mint: &Pubkey,
     source: &Pubkey,
     destination: &Pubkey,
+    token_program: &Pubkey,
     amount: u64,
 ) -> Instruction {
     program_ix(
@@ -324,7 +352,7 @@ pub fn spend_token_ix(
             mint: *mint,
             source: *source,
             destination: *destination,
-            token_program: TOKEN_PROGRAM_ID,
+            token_program: *token_program,
         },
         instruction::SpendToken { amount },
     )
@@ -387,14 +415,16 @@ pub fn device_call_ix(
     forward(ix, inner.accounts, &grant_vault)
 }
 
-/// Builds a `fund_grant` instruction of `amount` tokens of `mint` for grant
-/// `id` of `account`, signed by `device` and paid by `payer`.
+/// Builds a `fund_grant` instruction of `amount` tokens of `mint`, a mint of
+/// `token_program`, for grant `id` of `account`, signed by `device` and
+/// paid by `payer`.
 pub fn fund_grant_ix(
     device: &Pubkey,
     payer: &Pubkey,
     account: &Pubkey,
     id: u64,
     mint: &Pubkey,
+    token_program: &Pubkey,
     amount: u64,
 ) -> Instruction {
     let vault = vault_pda(account).0;
@@ -408,9 +438,13 @@ pub fn fund_grant_ix(
             grant: grant_pda(account, id).0,
             grant_vault,
             mint: *mint,
-            source: get_associated_token_address(&vault, mint),
-            destination: get_associated_token_address(&grant_vault, mint),
-            token_program: TOKEN_PROGRAM_ID,
+            source: get_associated_token_address_with_program_id(&vault, mint, token_program),
+            destination: get_associated_token_address_with_program_id(
+                &grant_vault,
+                mint,
+                token_program,
+            ),
+            token_program: *token_program,
             associated_token_program: ASSOCIATED_TOKEN_PROGRAM_ID,
             system_program: system_program::ID,
         },
@@ -420,13 +454,14 @@ pub fn fund_grant_ix(
 
 /// Builds a `sweep_grant_vault` instruction signed by `device` that empties
 /// `source`, a token account of `mint` of the grant vault of grant `id`,
-/// into the vault's associated token account.
+/// into the vault's associated token account, both of `token_program`.
 pub fn sweep_grant_vault_ix(
     device: &Pubkey,
     account: &Pubkey,
     id: u64,
     mint: &Pubkey,
     source: &Pubkey,
+    token_program: &Pubkey,
 ) -> Instruction {
     let vault = vault_pda(account).0;
     program_ix(
@@ -437,8 +472,8 @@ pub fn sweep_grant_vault_ix(
             grant_vault: grant_vault_pda(account, id),
             mint: *mint,
             source: *source,
-            destination: get_associated_token_address(&vault, mint),
-            token_program: TOKEN_PROGRAM_ID,
+            destination: get_associated_token_address_with_program_id(&vault, mint, token_program),
+            token_program: *token_program,
             system_program: system_program::ID,
         },
         instruction::SweepGrantVault { grant_id: id },
@@ -498,19 +533,62 @@ pub fn transfer_sol(svm: &mut LiteSVM, from: &Keypair, to: &Pubkey, lamports: u6
     send(svm, &[ix], from, &[]).expect("transfer failed");
 }
 
-/// Creates an SPL Token mint with `authority` as mint authority.
-pub fn create_mint(svm: &mut LiteSVM, payer: &Keypair, authority: &Pubkey, decimals: u8) -> Pubkey {
-    litesvm_token::CreateMint::new(svm, payer)
-        .authority(authority)
-        .decimals(decimals)
-        .send()
-        .expect("create mint failed")
+/// Creates `mint`, a mint of `token_program` with `authority` as mint
+/// authority, sized for `extension` and set up by its instruction first.
+fn initialize_mint(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    mint: &Keypair,
+    authority: &Pubkey,
+    decimals: u8,
+    token_program: &Pubkey,
+    extension: Option<(ExtensionType, Instruction)>,
+) {
+    let (extension_types, extension_ixs): (Vec<_>, Vec<_>) = extension.into_iter().unzip();
+    let space = ExtensionType::try_calculate_account_len::<Mint2022>(&extension_types)
+        .expect("mint size overflow");
+    let create = solana_system_interface::instruction::create_account(
+        &payer.pubkey(),
+        &mint.pubkey(),
+        svm.minimum_balance_for_rent_exemption(space),
+        space as u64,
+        token_program,
+    );
+    let initialize = initialize_mint2(token_program, &mint.pubkey(), authority, None, decimals)
+        .expect("initialize mint failed");
+    let ixs: Vec<_> = [create]
+        .into_iter()
+        .chain(extension_ixs)
+        .chain([initialize])
+        .collect();
+    send(svm, &ixs, payer, &[mint]).expect("create mint failed");
 }
 
-/// Creates the associated token account of `owner` for `mint`.
+/// Creates a mint of `token_program` with `authority` as mint authority.
+pub fn create_mint(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    authority: &Pubkey,
+    decimals: u8,
+    token_program: &Pubkey,
+) -> Pubkey {
+    let mint = Keypair::new();
+    initialize_mint(svm, payer, &mint, authority, decimals, token_program, None);
+    mint.pubkey()
+}
+
+/// Returns the token program that owns `mint`.
+pub fn token_program_of(svm: &LiteSVM, mint: &Pubkey) -> Pubkey {
+    svm.get_account(mint).expect("mint not found").owner
+}
+
+/// Creates the associated token account of `owner` for `mint`, under the
+/// token program of the mint.
 pub fn create_ata(svm: &mut LiteSVM, payer: &Keypair, mint: &Pubkey, owner: &Pubkey) -> Pubkey {
+    let token_program = token_program_of(svm, mint);
     litesvm_token::CreateAssociatedTokenAccount::new(svm, payer, mint)
         .owner(owner)
+        .token_program_id(&token_program)
         .send()
         .expect("create associated token account failed")
 }
@@ -528,7 +606,8 @@ pub fn create_token_account(
         .expect("create token account failed")
 }
 
-/// Mints `amount` of `mint` into `destination`, signed by the mint `authority`.
+/// Mints `amount` of `mint` into `destination`, signed by the mint
+/// `authority`, under the token program of the mint.
 pub fn mint_to(
     svm: &mut LiteSVM,
     payer: &Keypair,
@@ -537,76 +616,204 @@ pub fn mint_to(
     destination: &Pubkey,
     amount: u64,
 ) {
-    litesvm_token::MintTo::new(svm, payer, mint, destination, amount)
-        .owner(authority)
-        .send()
-        .expect("mint to failed");
+    let token_program = token_program_of(svm, mint);
+    let ix = token_instruction::mint_to(
+        &token_program,
+        mint,
+        destination,
+        &authority.pubkey(),
+        &[],
+        amount,
+    )
+    .expect("mint to instruction failed");
+    send(svm, &[ix], payer, &[authority]).expect("mint to failed");
 }
 
-/// Creates a mint and deposits `amount` of it to `vault`.
+/// Creates the associated token account of `vault` for `mint` and mints
+/// `amount` into it, signed by `issuer`, the mint authority.
+///
+/// Returns the vault token account.
+fn deposit(
+    svm: &mut LiteSVM,
+    issuer: &Keypair,
+    mint: &Pubkey,
+    vault: &Pubkey,
+    amount: u64,
+) -> Pubkey {
+    let vault_ata = create_ata(svm, issuer, mint, vault);
+    mint_to(svm, issuer, mint, issuer, &vault_ata, amount);
+    vault_ata
+}
+
+/// Creates an SPL Token mint and deposits `amount` of it to `vault`.
 ///
 /// Returns the mint and the vault token account.
 pub fn deposit_tokens(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pubkey, Pubkey) {
     let issuer = funded_keypair(svm);
-    let mint = create_mint(svm, &issuer, &issuer.pubkey(), 6);
-    let vault_ata = create_ata(svm, &issuer, &mint, vault);
-    mint_to(svm, &issuer, &mint, &issuer, &vault_ata, amount);
+    let mint = create_mint(svm, &issuer, &issuer.pubkey(), 6, &TOKEN_PROGRAM_ID);
+    let vault_ata = deposit(svm, &issuer, &mint, vault, amount);
     (mint, vault_ata)
 }
 
-/// Creates the Token-2022 associated token account of `owner` for `mint`.
-pub fn create_ata_2022(
-    svm: &mut LiteSVM,
-    payer: &Keypair,
-    mint: &Pubkey,
-    owner: &Pubkey,
-) -> Pubkey {
-    litesvm_token::CreateAssociatedTokenAccount::new(svm, payer, mint)
-        .owner(owner)
-        .token_program_id(&TOKEN_2022_PROGRAM_ID)
-        .send()
-        .expect("create Token-2022 associated token account failed")
-}
-
-/// Creates a Token-2022 mint and deposits `amount` of it to the Token-2022
-/// associated token account of `vault`.
+/// Creates a Token-2022 mint with no extension and deposits `amount` of it
+/// to the Token-2022 associated token account of `vault`.
 ///
 /// Returns the mint and the vault token account.
 pub fn deposit_token_2022(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pubkey, Pubkey) {
     let issuer = funded_keypair(svm);
-    let mint = Keypair::new();
-    let create = solana_system_interface::instruction::create_account(
-        &issuer.pubkey(),
-        &mint.pubkey(),
-        svm.minimum_balance_for_rent_exemption(Mint::LEN),
-        Mint::LEN as u64,
-        &TOKEN_2022_PROGRAM_ID,
-    );
-    let initialize = token_2022_instruction::initialize_mint2(
-        &TOKEN_2022_PROGRAM_ID,
-        &mint.pubkey(),
-        &issuer.pubkey(),
-        None,
-        6,
-    )
-    .expect("initialize Token-2022 mint failed");
-    send(svm, &[create, initialize], &issuer, &[&mint]).expect("create Token-2022 mint failed");
-    let vault_ata = create_ata_2022(svm, &issuer, &mint.pubkey(), vault);
-    let mint_to = token_2022_instruction::mint_to(
-        &TOKEN_2022_PROGRAM_ID,
-        &mint.pubkey(),
-        &vault_ata,
-        &issuer.pubkey(),
-        &[],
-        amount,
-    )
-    .expect("Token-2022 mint to failed");
-    send(svm, &[mint_to], &issuer, &[]).expect("Token-2022 mint to failed");
-    (mint.pubkey(), vault_ata)
+    let mint = create_mint(svm, &issuer, &issuer.pubkey(), 6, &TOKEN_2022_PROGRAM_ID);
+    let vault_ata = deposit(svm, &issuer, &mint, vault, amount);
+    (mint, vault_ata)
 }
 
-/// A test exchange pool of two SPL Token mints.
+/// An extension a Token-2022 mint is created with.
+pub enum MintExtension {
+    /// A fee of `basis_points` of each transfer, at most `maximum_fee`,
+    /// withheld from what the destination receives.
+    TransferFee {
+        /// Fee in hundredths of a percent of the transferred amount.
+        basis_points: u16,
+        /// Largest fee of one transfer.
+        maximum_fee: u64,
+    },
+    /// A transfer hook that Token-2022 calls on every transfer.
+    TransferHook(Pubkey),
+}
+
+/// Creates a Token-2022 mint with `extension` and 6 decimals, with `issuer`
+/// as mint authority and extension authority.
+pub fn create_mint_with_extension(
+    svm: &mut LiteSVM,
+    issuer: &Keypair,
+    extension: MintExtension,
+) -> Pubkey {
+    let mint = Keypair::new();
+    let (extension_type, initialize_extension) = match extension {
+        MintExtension::TransferFee {
+            basis_points,
+            maximum_fee,
+        } => (
+            ExtensionType::TransferFeeConfig,
+            initialize_transfer_fee_config(
+                &TOKEN_2022_PROGRAM_ID,
+                &mint.pubkey(),
+                Some(&issuer.pubkey()),
+                Some(&issuer.pubkey()),
+                basis_points,
+                maximum_fee,
+            ),
+        ),
+        MintExtension::TransferHook(program) => (
+            ExtensionType::TransferHook,
+            transfer_hook::instruction::initialize(
+                &TOKEN_2022_PROGRAM_ID,
+                &mint.pubkey(),
+                Some(issuer.pubkey()),
+                Some(program),
+            ),
+        ),
+    };
+    let initialize_extension = initialize_extension.expect("initialize extension failed");
+    initialize_mint(
+        svm,
+        issuer,
+        &mint,
+        &issuer.pubkey(),
+        6,
+        &TOKEN_2022_PROGRAM_ID,
+        Some((extension_type, initialize_extension)),
+    );
+    mint.pubkey()
+}
+
+/// Creates a Token-2022 mint with `extension` and deposits `amount` of it
+/// to the Token-2022 associated token account of `vault`.
+///
+/// Returns the mint and the vault token account.
+pub fn deposit_extension_tokens(
+    svm: &mut LiteSVM,
+    vault: &Pubkey,
+    extension: MintExtension,
+    amount: u64,
+) -> (Pubkey, Pubkey) {
+    let issuer = funded_keypair(svm);
+    let mint = create_mint_with_extension(svm, &issuer, extension);
+    let vault_ata = deposit(svm, &issuer, &mint, vault, amount);
+    (mint, vault_ata)
+}
+
+/// Builds a Token-2022 `harvest_withheld_tokens_to_mint` that moves the
+/// transfer fees withheld in `sources` to `mint`. Needs no signer.
+pub fn harvest_ix(mint: &Pubkey, sources: &[&Pubkey]) -> Instruction {
+    harvest_withheld_tokens_to_mint(&TOKEN_2022_PROGRAM_ID, mint, sources)
+        .expect("harvest instruction failed")
+}
+
+/// Derives the validation account of `mint` under the test transfer hook.
+pub fn hook_validation_pda(mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[EXTRA_ACCOUNT_METAS_SEED, mint.as_ref()], &TEST_HOOK_ID).0
+}
+
+/// Derives the counter of `mint` under the test transfer hook.
+pub fn hook_counter_pda(mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[COUNTER_SEED, mint.as_ref()], &TEST_HOOK_ID).0
+}
+
+/// Creates a Token-2022 mint whose transfer hook is the test hook, sets the
+/// hook up with `mode`, and deposits `amount` of it to the Token-2022
+/// associated token account of `vault`.
+///
+/// Returns the mint and the vault token account.
+pub fn deposit_hooked_tokens(
+    svm: &mut LiteSVM,
+    vault: &Pubkey,
+    mode: HookMode,
+    amount: u64,
+) -> (Pubkey, Pubkey) {
+    let (mint, vault_ata) = deposit_extension_tokens(
+        svm,
+        vault,
+        MintExtension::TransferHook(TEST_HOOK_ID),
+        amount,
+    );
+    let payer = funded_keypair(svm);
+    let ix = Instruction {
+        program_id: TEST_HOOK_ID,
+        accounts: test_hook::accounts::Initialize {
+            payer: payer.pubkey(),
+            mint,
+            extra_account_metas: hook_validation_pda(&mint),
+            counter: hook_counter_pda(&mint),
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: test_hook::instruction::Initialize { mode }.data(),
+    };
+    send(svm, &[ix], &payer, &[]).expect("initialize test hook failed");
+    (mint, vault_ata)
+}
+
+/// Returns `ix` with the accounts the test hook needs for a transfer of
+/// `mint` appended as remaining accounts: the hook program, the validation
+/// account and the counter.
+pub fn with_hook_accounts(mut ix: Instruction, mint: &Pubkey) -> Instruction {
+    ix.accounts.extend([
+        AccountMeta::new_readonly(TEST_HOOK_ID, false),
+        AccountMeta::new_readonly(hook_validation_pda(mint), false),
+        AccountMeta::new(hook_counter_pda(mint), false),
+    ]);
+    ix
+}
+
+/// Returns the counter of `mint` under the test transfer hook.
+pub fn hook_counter(svm: &LiteSVM, mint: &Pubkey) -> Counter {
+    fetch(svm, &hook_counter_pda(mint))
+}
+
+/// A test exchange pool of two mints of one token program.
 pub struct Pool {
+    /// Token program of both mints.
+    pub token_program: Pubkey,
     /// Mint authority of both mints.
     pub issuer: Keypair,
     /// Mint the pool takes in a swap.
@@ -624,16 +831,17 @@ pub fn pool_pda() -> Pubkey {
     Pubkey::find_program_address(&[POOL_SEED], &TEST_DEX_ID).0
 }
 
-/// Creates mints A and B and the pool token accounts of the test exchange,
-/// with [`POOL_LIQUIDITY`] of mint B in the pool.
-pub fn create_pool(svm: &mut LiteSVM) -> Pool {
+/// Creates mints A and B of `token_program` and the pool token accounts of
+/// the test exchange, with [`POOL_LIQUIDITY`] of mint B in the pool.
+pub fn create_pool(svm: &mut LiteSVM, token_program: &Pubkey) -> Pool {
     let issuer = funded_keypair(svm);
-    let mint_a = create_mint(svm, &issuer, &issuer.pubkey(), 6);
-    let mint_b = create_mint(svm, &issuer, &issuer.pubkey(), 6);
+    let mint_a = create_mint(svm, &issuer, &issuer.pubkey(), 6, token_program);
+    let mint_b = create_mint(svm, &issuer, &issuer.pubkey(), 6, token_program);
     let pool_a = create_ata(svm, &issuer, &mint_a, &pool_pda());
     let pool_b = create_ata(svm, &issuer, &mint_b, &pool_pda());
     mint_to(svm, &issuer, &mint_b, &issuer, &pool_b, POOL_LIQUIDITY);
     Pool {
+        token_program: *token_program,
         issuer,
         mint_a,
         mint_b,
@@ -671,7 +879,7 @@ pub fn swap_ix(
             user_out: *user_b,
             pool_in: pool.pool_a,
             pool_out: pool.pool_b,
-            token_program: TOKEN_PROGRAM_ID,
+            token_program: pool.token_program,
         },
         test_dex::instruction::Swap { amount_in, min_out },
     )
@@ -704,7 +912,7 @@ pub fn deposit_ix(
             mint: pool.mint_a,
             source: *source,
             pool_token: pool.pool_a,
-            token_program: TOKEN_PROGRAM_ID,
+            token_program: pool.token_program,
             system_program: system_program::ID,
         },
         test_dex::instruction::Deposit { amount },
@@ -728,7 +936,7 @@ pub fn withdraw_ix(
             mint: pool.mint_a,
             pool_token: pool.pool_a,
             destination: *destination,
-            token_program: TOKEN_PROGRAM_ID,
+            token_program: pool.token_program,
         },
         test_dex::instruction::Withdraw { amount },
     )
@@ -959,6 +1167,16 @@ pub fn assert_dex_error(result: TransactionResult, expected: DexError) {
     assert_error_code(result, ERROR_CODE_OFFSET + expected as u32);
 }
 
+/// Asserts that `result` failed with the test transfer hook error `expected`.
+pub fn assert_hook_error(result: TransactionResult, expected: HookError) {
+    assert_error_code(result, ERROR_CODE_OFFSET + expected as u32);
+}
+
+/// Asserts that `result` failed with the transfer hook interface error `expected`.
+pub fn assert_transfer_hook_error(result: TransactionResult, expected: TransferHookError) {
+    assert_error_code(result, expected as u32);
+}
+
 /// Asserts that `result` failed with the Anchor framework error `expected`.
 pub fn assert_anchor_error(result: TransactionResult, expected: ErrorCode) {
     assert_error_code(result, expected as u32);
@@ -971,6 +1189,11 @@ pub fn assert_system_error(result: TransactionResult, expected: SystemError) {
 
 /// Asserts that `result` failed with the SPL Token program error `expected`.
 pub fn assert_token_error(result: TransactionResult, expected: TokenError) {
+    assert_error_code(result, expected as u32);
+}
+
+/// Asserts that `result` failed with the Token-2022 program error `expected`.
+pub fn assert_token_2022_error(result: TransactionResult, expected: Token2022Error) {
     assert_error_code(result, expected as u32);
 }
 

@@ -8,6 +8,7 @@ skip-lint = false
 [programs.localnet]
 account_custody = "CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH"
 test_dex = "67PaARWCRJtovmeGYWf5mNoAxeqCu4TRr9b3h4j1L3Yi"
+test_hook = "FKEh96MigG42LQ3GcWjenF7sWEP8B614TtqtXnkwQeQ8"
 
 [provider]
 cluster = "localnet"

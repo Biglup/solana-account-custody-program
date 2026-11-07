@@ -1,4 +1,4 @@
-//! Tests for withdrawing SOL and SPL tokens from an account vault.
+//! Tests for withdrawing SOL, SPL Token and Token-2022 tokens from an account vault.
 
 mod common;
 
@@ -7,12 +7,17 @@ use anchor_lang::{error::ErrorCode, prelude::Pubkey};
 use common::*;
 use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
+use spl_transfer_hook_interface::error::TransferHookError;
+use test_hook::HookError;
 
 /// Lamports deposited to the vault before each SOL withdrawal.
 const DEPOSIT_LAMPORTS: u64 = 1_000_000_000;
 
 /// Tokens deposited to the vault before each token withdrawal.
 const DEPOSIT_TOKENS: u64 = 500;
+
+/// Transfer fee of the transfer fee mints, one percent.
+const FEE_BASIS_POINTS: u16 = 100;
 
 #[test]
 fn second_device_withdraws_sol() {
@@ -46,6 +51,7 @@ fn second_device_withdraws_tokens() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         200,
     );
 
@@ -113,6 +119,7 @@ fn rejects_stranger_token_withdrawal() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT_TOKENS,
     );
 
@@ -136,6 +143,7 @@ fn rejects_mint_not_matching_vault_token_account() {
         &other_mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT_TOKENS,
     );
 
@@ -159,6 +167,7 @@ fn rejects_destination_of_another_mint() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT_TOKENS,
     );
 
@@ -181,6 +190,7 @@ fn rejects_another_accounts_vault_token_account() {
         &mint,
         &other_vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT_TOKENS,
     );
 
@@ -192,26 +202,139 @@ fn rejects_another_accounts_vault_token_account() {
 }
 
 #[test]
-fn rejects_token_2022_mint() {
+fn withdraws_token_2022() {
     let mut svm = setup();
     let fixture = account_with_two_devices(&mut svm);
     let (mint, vault_ata) = deposit_token_2022(&mut svm, &fixture.vault, DEPOSIT_TOKENS);
-    let destination = create_ata_2022(&mut svm, &fixture.owner, &mint, &fixture.owner.pubkey());
+    let destination = create_ata(&mut svm, &fixture.owner, &mint, &Pubkey::new_unique());
     let ix = withdraw_token_ix(
         &fixture.owner.pubkey(),
         &fixture.address,
         &mint,
         &vault_ata,
         &destination,
-        DEPOSIT_TOKENS,
+        &TOKEN_2022_PROGRAM_ID,
+        200,
     );
 
-    assert_anchor_error(
-        send(&mut svm, &[ix], &fixture.owner, &[]),
-        ErrorCode::AccountOwnedByWrongProgram,
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("withdraw_token failed");
+
+    assert_eq!(token_balance(&svm, &vault_ata), 300);
+    assert_eq!(token_balance(&svm, &destination), 200);
+}
+
+#[test]
+fn withdraws_transfer_fee_token_less_fee() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let fee = MintExtension::TransferFee {
+        basis_points: FEE_BASIS_POINTS,
+        maximum_fee: u64::MAX,
+    };
+    let (mint, vault_ata) = deposit_extension_tokens(&mut svm, &fixture.vault, fee, DEPOSIT_TOKENS);
+    let destination = create_ata(&mut svm, &fixture.owner, &mint, &Pubkey::new_unique());
+    let ix = withdraw_token_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        200,
+    );
+
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("withdraw_token failed");
+
+    assert_eq!(token_balance(&svm, &vault_ata), 300);
+    assert_eq!(token_balance(&svm, &destination), 198);
+}
+
+#[test]
+fn withdraws_through_accepting_transfer_hook() {
+    let mut svm = setup_with_test_hook();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) =
+        deposit_hooked_tokens(&mut svm, &fixture.vault, HookMode::Count, DEPOSIT_TOKENS);
+    let destination = create_ata(&mut svm, &fixture.owner, &mint, &Pubkey::new_unique());
+    let ix = withdraw_token_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        200,
+    );
+
+    send(
+        &mut svm,
+        &[with_hook_accounts(ix, &mint)],
+        &fixture.owner,
+        &[],
+    )
+    .expect("withdraw_token failed");
+
+    assert_eq!(token_balance(&svm, &vault_ata), 300);
+    assert_eq!(token_balance(&svm, &destination), 200);
+    let counter = hook_counter(&svm, &mint);
+    assert_eq!(counter.transfers, 1);
+    assert_eq!(counter.amount, 200);
+}
+
+#[test]
+fn rejecting_transfer_hook_blocks_withdrawal() {
+    let mut svm = setup_with_test_hook();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) =
+        deposit_hooked_tokens(&mut svm, &fixture.vault, HookMode::Reject, DEPOSIT_TOKENS);
+    let destination = create_ata(&mut svm, &fixture.owner, &mint, &Pubkey::new_unique());
+    let ix = withdraw_token_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        200,
+    );
+
+    assert_hook_error(
+        send(
+            &mut svm,
+            &[with_hook_accounts(ix, &mint)],
+            &fixture.owner,
+            &[],
+        ),
+        HookError::Rejected,
     );
     assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT_TOKENS);
     assert_eq!(token_balance(&svm, &destination), 0);
+}
+
+#[test]
+fn rejects_hooked_withdrawal_without_hook_accounts() {
+    let mut svm = setup_with_test_hook();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) =
+        deposit_hooked_tokens(&mut svm, &fixture.vault, HookMode::Count, DEPOSIT_TOKENS);
+    let destination = create_ata(&mut svm, &fixture.owner, &mint, &Pubkey::new_unique());
+    let ix = withdraw_token_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        200,
+    );
+
+    assert_transfer_hook_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        TransferHookError::IncorrectAccount,
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT_TOKENS);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(hook_counter(&svm, &mint).transfers, 0);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use anchor_lang::{
     error::ErrorCode,
     prelude::Pubkey,
     solana_program::{
-        instruction::{error::InstructionError, Instruction},
+        instruction::{error::InstructionError, AccountMeta, Instruction},
         program_option::COption,
     },
     system_program,
@@ -151,6 +151,7 @@ fn spend_token_to_grantee(token: &TokenGranted) -> Instruction {
         &token.mint,
         &token.vault_ata,
         &token.destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     )
 }
@@ -195,6 +196,7 @@ fn attack_account_substitution_other_users_account() {
         &mint,
         &victim_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT,
     );
 
@@ -316,6 +318,7 @@ fn attack_grant_substitution_token_grant_of_another_account() {
         &mint,
         &victim_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -592,6 +595,7 @@ fn attack_missing_signer_device_on_withdraw_token() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         DEPOSIT,
     );
 
@@ -702,7 +706,7 @@ fn attack_token_substitution_source_not_vault_ata() {
     let mut svm = setup();
     let fixture = account_with_two_devices(&mut svm);
     let issuer = funded_keypair(&mut svm);
-    let mint = create_mint(&mut svm, &issuer, &issuer.pubkey(), 6);
+    let mint = create_mint(&mut svm, &issuer, &issuer.pubkey(), 6, &TOKEN_PROGRAM_ID);
     create_ata(&mut svm, &issuer, &mint, &fixture.vault);
     let side_account = create_token_account(&mut svm, &issuer, &mint, &fixture.vault);
     mint_to(&mut svm, &issuer, &mint, &issuer, &side_account, DEPOSIT);
@@ -715,6 +719,7 @@ fn attack_token_substitution_source_not_vault_ata() {
         &mint,
         &side_account,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -741,6 +746,7 @@ fn attack_token_substitution_source_and_vault_of_another_account() {
         &mint,
         &victim_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
     let ix = substitute(ix, &granted.fixture.vault, &victim.vault);
@@ -779,6 +785,7 @@ fn attack_token_substitution_destination_of_another_mint_for_listed_recipient() 
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -824,6 +831,48 @@ fn attack_program_substitution_fake_system_program() {
         ErrorCode::InvalidProgramId,
     );
     assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+}
+
+/// A transfer hook that lists the vault as a writable signer gets neither privilege.
+#[test]
+fn attack_transfer_hook_lists_vault_as_signer() {
+    let mut svm = setup_with_test_hook();
+    let fixture = account_with_two_devices(&mut svm);
+    let vault = fixture.vault;
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &vault, DEPOSIT);
+    let mode = HookMode::Steal { authority: vault };
+    let (mint, vault_ata) = deposit_hooked_tokens(&mut svm, &vault, mode, DEPOSIT);
+    let granted = grant_with_caps(&mut svm, fixture, Some(mint), PER_CALL_CAP, CAP);
+    let grantee = granted.grantee.pubkey();
+    let destination = create_ata(&mut svm, &granted.grantee, &mint, &grantee);
+    let spend = spend_token_ix(
+        &grantee,
+        &granted.fixture.address,
+        &granted.grant,
+        &mint,
+        &vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        PER_CALL_CAP,
+    );
+    let mut ix = with_hook_accounts(spend, &mint);
+    ix.accounts.extend([
+        AccountMeta::new(vault, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ]);
+    let counter = hook_counter_pda(&mint);
+    let counter_lamports = balance(&svm, &counter);
+
+    assert_transaction_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        TransactionError::InstructionError(0, InstructionError::PrivilegeEscalation),
+    );
+    assert_eq!(balance(&svm, &vault), DEPOSIT);
+    assert_eq!(balance(&svm, &counter), counter_lamports);
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
 }
 
 /// A SOL grant closed earlier in the same transaction cannot be spent.
@@ -1001,6 +1050,7 @@ fn attack_arithmetic_max_caps_cannot_overdraw_token_vault() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         u64::MAX,
     );
 
@@ -1152,7 +1202,7 @@ struct CallGranted {
 
 /// Creates a pool and an account holding [`DEPOSIT`] of mint A.
 fn pooled(svm: &mut LiteSVM) -> Pooled {
-    let pool = create_pool(svm);
+    let pool = create_pool(svm, &TOKEN_PROGRAM_ID);
     let fixture = account_with_two_devices(svm);
     let vault_a = create_ata(svm, &fixture.owner, &pool.mint_a, &fixture.vault);
     mint_to(
@@ -1194,6 +1244,7 @@ fn call_grant(svm: &mut LiteSVM, pooled: &Pooled, id: u64) -> CallGranted {
         &address,
         id,
         &pool.mint_a,
+        &TOKEN_PROGRAM_ID,
         FUNDS,
     );
     send(svm, &[fund], owner, &[]).expect("fund_grant failed");

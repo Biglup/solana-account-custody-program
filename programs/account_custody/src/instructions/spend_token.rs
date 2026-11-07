@@ -1,7 +1,7 @@
-//! Moves SPL tokens out of an account vault on behalf of a grantee.
+//! Moves SPL Token or Token-2022 tokens out of an account vault on behalf of a grantee.
 
 use anchor_lang::prelude::*;
-use anchor_spl::token::{Mint, Token, TokenAccount};
+use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
@@ -11,6 +11,9 @@ use crate::{
 };
 
 /// Accounts of the `spend_token` instruction.
+///
+/// For a mint with a transfer hook, the remaining accounts hold the hook
+/// program, its validation account and the extra accounts it lists.
 #[derive(Accounts)]
 pub struct SpendToken<'info> {
     /// The grantee of the grant.
@@ -37,41 +40,51 @@ pub struct SpendToken<'info> {
     )]
     pub grant: Account<'info, Grant>,
     /// Mint of the spent token.
-    pub mint: Account<'info, Mint>,
+    pub mint: InterfaceAccount<'info, Mint>,
     /// Associated token account of the vault for the mint.
     #[account(
         mut,
         associated_token::mint = mint,
-        associated_token::authority = vault
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
     )]
-    pub source: Account<'info, TokenAccount>,
+    pub source: InterfaceAccount<'info, TokenAccount>,
     /// Token account of the same mint. Its owner is the recipient.
     #[account(
         mut,
         constraint = destination.mint == mint.key() @ CustodyError::WrongMint
     )]
-    pub destination: Account<'info, TokenAccount>,
-    /// SPL Token program, used for the transfer.
-    pub token_program: Program<'info, Token>,
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    /// SPL Token or Token-2022, the token program of the mint, used for the transfer.
+    pub token_program: Interface<'info, TokenInterface>,
 }
 
 /// Lowers the grant remaining cap by `amount` and transfers `amount` tokens
 /// from the vault token account to the destination.
-pub fn handle_spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
-    ctx.accounts.grant.spend(
-        &ctx.accounts.account,
+///
+/// For a mint with a transfer fee, `amount` is what leaves the vault and
+/// counts against the caps. The destination receives `amount` less the fee.
+pub fn handle_spend_token<'info>(
+    ctx: Context<'info, SpendToken<'info>>,
+    amount: u64,
+) -> Result<()> {
+    let accounts = ctx.accounts;
+    accounts.grant.spend(
+        &accounts.account,
         Clock::get()?.unix_timestamp,
         amount,
-        &ctx.accounts.destination.owner,
+        &accounts.destination.owner,
     )?;
 
-    let account_key = ctx.accounts.account.key();
+    let account_key = accounts.account.key();
     transfer_tokens(
-        &ctx.accounts.mint,
-        &ctx.accounts.source,
-        &ctx.accounts.destination,
-        &ctx.accounts.vault,
-        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
+        &accounts.token_program,
+        &accounts.mint,
+        &accounts.source,
+        &accounts.destination,
+        &accounts.vault,
+        &vault_seeds(&account_key, &accounts.account.vault_bump),
+        ctx.remaining_accounts,
         amount,
     )
 }

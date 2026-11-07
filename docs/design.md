@@ -4,6 +4,8 @@ The program is one Anchor program with nine instructions. It stores two
 kinds of account and signs for a third. This document describes them,
 the checks each instruction makes, and how the design maps to the
 Cardano contract. Terms are defined in the [overview](overview.md).
+Why a custom program rather than an existing one is recorded in
+[ADR 0001](adr/0001-a-custom-program-rather-than-existing-ones.md).
 
 ## Accounts
 
@@ -45,8 +47,8 @@ so ids are never reused, even after a grant is closed.
 ## Instructions
 
 After creation, every instruction checks the `CustodyAccount` against
-its seeds and stored bump. Every instruction that names the vault checks it
-against the account's vault seeds and stored vault bump.
+its seeds and stored bump. Every instruction that names the vault
+checks it against the account's vault seeds and stored vault bump.
 
 | Instruction | Signers | Checks | Effect |
 | --- | --- | --- | --- |

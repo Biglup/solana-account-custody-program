@@ -25,8 +25,8 @@ nothing.
 
 ## Attackers
 
-- **A grantee** trying to move more than its grant allows, another
-  asset, to another recipient, after expiry or after revocation, or,
+- **A grantee** trying to move more than its grant allows, in total or
+  within one period, another asset, to another recipient, after expiry or after revocation, or,
   under a call grant, to use a call to reach the vault or another
   grant's grant vault.
 - **An outsider** with no key, or with a key of another account.
@@ -264,9 +264,61 @@ The property tests in
 [properties.rs](../programs/account_custody/tests/properties.rs) run
 random caps and sequences of amounts. `total_spent_never_exceeds_cap`,
 `no_spend_exceeds_per_call_cap` and `remaining_is_cap_minus_accepted`
-check `Grant::spend` directly. `spend_sol_sequence_follows_rules` sends
+check `Grant::spend` directly.
+`spent_per_period_never_exceeds_cap` and
+`remaining_is_cap_minus_spent_in_current_period` do the same for random
+sequences of spends and waits under a refilling grant. `spend_sol_sequence_follows_rules` sends
 real `spend_sol` transactions and checks that the vault and the
 remaining cap move by the accepted total.
+
+## Periodic reset
+
+Attack. Under a grant with a period, spend more than the cap within one
+period: spend the cap, then spend again before the period ends, or wait
+several periods to collect several caps at once. Issue or renew a
+grant with a negative period or a period of a few seconds, so that the
+cap refills almost at every spend. Overflow the reset arithmetic.
+
+Mitigation. `Grant::refill` sets `remaining` to `cap` only when
+`now - last_reset` is at least `period`, and moves `last_reset` forward
+by whole periods only, so each period starts no earlier than the last
+one ended. Skipped periods add nothing: one refill always restores
+exactly `cap`. Within one period the grantee moves at most `cap`, and
+before the period ends a spend or call past it fails with
+`CapExceeded`. The refill runs in `Grant::spend` and in
+`call_with_grant` after the liveness and expiry checks and before the
+caps. `issue_grant` and `renew_grant` accept a period of 0, which never
+refills, or one of at least `MIN_PERIOD`, 60 seconds (`InvalidPeriod`).
+The reset arithmetic is checked (`Overflow`).
+
+Periods are aligned to the issue or renewal time, not sliding. A
+grantee that spends the cap at the end of one period can spend the cap
+again at the start of the next, so any span shorter than one period
+that crosses a period boundary can see up to twice the cap. A device
+that needs a tighter bound sets a smaller cap.
+
+Tests: `refill_waits_for_whole_period`, `refill_at_exact_boundary`,
+`refill_skips_whole_periods`, `refill_never_happens_with_zero_period`,
+`refill_does_not_raise_remaining_within_period`,
+`spend_refills_before_cap_check`,
+`check_terms_refuses_short_or_negative_period`,
+`check_terms_accepts_zero_or_minimum_period` in
+[state.rs](../programs/account_custody/src/state.rs);
+`refills_sol_cap_after_period`, `rejects_sol_spend_before_period_ends`,
+`refills_once_after_skipped_periods`,
+`grant_without_period_never_refills`,
+`refills_token_cap_after_period` in
+[spend.rs](../programs/account_custody/tests/spend.rs);
+`refills_call_cap_after_period`,
+`rejects_call_outflow_before_period_ends` in
+[calls.rs](../programs/account_custody/tests/calls.rs);
+`rejects_period_shorter_than_minimum`,
+`issues_grant_with_minimum_period`,
+`rejects_renewal_with_period_shorter_than_minimum` in
+[grants.rs](../programs/account_custody/tests/grants.rs); and
+`spent_per_period_never_exceeds_cap`,
+`remaining_is_cap_minus_spent_in_current_period` in
+[properties.rs](../programs/account_custody/tests/properties.rs).
 
 ## Grant renewal
 
@@ -286,7 +338,10 @@ accepted only on a call grant and an empty one only on a transfer grant
 they never change. A rejected renewal changes nothing.
 
 A renewal sets `remaining` to the new cap, whatever the grantee spent
-before. The new cap is what the device allows from the renewal on.
+before, and starts a new period at the renewal. The new cap is what the
+device allows from the renewal on. Renewing a call grant, including an
+expired one, lets the grantee reach whatever its grant vault still holds
+again, under the new program list.
 
 Tests, in [grants.rs](../programs/account_custody/tests/grants.rs):
 `renew_extends_expiry_and_resets_remaining`, `renews_expired_grant`,
@@ -294,6 +349,7 @@ Tests, in [grants.rs](../programs/account_custody/tests/grants.rs):
 `rejects_stranger_renewing_grant`, `rejects_renewing_revoked_grant`,
 `rejects_renewing_grant_of_another_account`,
 `rejects_renewal_with_expiry_not_in_future`,
+`rejects_renewal_with_period_shorter_than_minimum`,
 `rejects_renewal_listing_forbidden_program`,
 `rejects_renewal_turning_transfer_grant_into_call_grant`,
 `rejects_renewal_turning_call_grant_into_transfer_grant`.
@@ -386,7 +442,7 @@ revoked grants were issued.
 
 Mitigation. The remaining cap is lowered with checked subtraction
 (`CapExceeded`). `next_grant_id` and `generation` rise with checked
-addition (`Overflow`). A spend never moves more than the vault holds:
+addition, and the periodic reset uses checked arithmetic (`Overflow`). A spend never moves more than the vault holds:
 the system program or the token program refuses the transfer, and the
 whole transaction, the lowered cap included, is rolled back. For tokens
 the SPL Token program fails with `InsufficientFunds`.
@@ -462,8 +518,12 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **Revocation races.** A spend that lands before a revoke or a close
   stands. Once the revoke lands, every later spend under an older grant
   fails.
-- **Expiry uses the cluster clock.** `expires_at` is compared with the
-  `Clock` sysvar's unix timestamp, not wall time.
+- **Expiry and periods use the cluster clock.** `expires_at` and the
+  periodic reset are compared with the `Clock` sysvar's unix timestamp,
+  not wall time.
+- **Periods are aligned, not sliding.** A grantee can spend the cap at
+  the end of one period and again at the start of the next, up to twice
+  the cap within a span shorter than one period.
 - **Rent is not returned to the payer.** Closing a grant moves its rent
   to the vault. The `CustodyAccount` is never closed, so its rent stays
   locked. Sweeping a grant vault token account moves its rent to the

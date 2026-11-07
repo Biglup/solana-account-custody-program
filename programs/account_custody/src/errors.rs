@@ -93,4 +93,7 @@ pub enum CustodyError {
     /// A renewal would turn a transfer grant into a call grant, or the reverse.
     #[msg("Renewal cannot change a grant between transfer and call")]
     GrantKindChanged,
+    /// The grant period is negative, or above zero and shorter than the minimum.
+    #[msg("Period must be zero or at least 60 seconds")]
+    InvalidPeriod,
 }

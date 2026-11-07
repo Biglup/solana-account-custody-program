@@ -49,17 +49,17 @@ pub struct CallWithGrant<'info> {
 /// by the grant vault, then lowers the grant remaining cap by the net
 /// outflow of the grant's mint.
 ///
-/// The grant must be live. After the call the grant vault and its token
-/// accounts must pass [`verify`], and a net outflow above zero must be
-/// within both caps.
+/// The grant must be live, and it refills with [`Grant::refill`] before the
+/// call. After the call the grant vault and its token accounts must pass
+/// [`verify`], and a net outflow above zero must be within both caps.
 pub fn handle_call_with_grant<'info>(
     ctx: Context<'info, CallWithGrant<'info>>,
     data: Vec<u8>,
 ) -> Result<()> {
     let accounts = ctx.accounts;
-    accounts
-        .grant
-        .check_live(&accounts.account, Clock::get()?.unix_timestamp)?;
+    let now = Clock::get()?.unix_timestamp;
+    accounts.grant.check_live(&accounts.account, now)?;
+    accounts.grant.refill(now)?;
     let mint = accounts.grant.mint.ok_or(CustodyError::WrongAsset)?;
 
     let grant_vault = accounts.grant_vault.to_account_info();

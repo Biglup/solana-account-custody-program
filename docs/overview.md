@@ -25,9 +25,10 @@ The program solves both problems on chain:
 - Any device has full authority over the account. Losing one device
   costs nothing while another remains.
 - An **agent** holds a **grant**: a permission for one grantee key to
-  move one asset, bounded by caps, an expiry and a recipient list. The
-  program checks it on every spend, and any device can revoke it in one
-  transaction.
+  move one asset, bounded by caps, an expiry and a recipient list. A
+  grant with a period refills its cap every period, for a daily or
+  weekly budget. The program checks it on every spend, and any device
+  can revoke it in one transaction.
 - A **call grant** lets the agent call a few listed programs, such as
   exchanges, instead of transferring. Each call grant has its own
   **grant vault**, funded by devices, which signs the calls. The vault
@@ -91,15 +92,20 @@ stateDiagram-v2
 ```
 
 - **Issue.** A device creates the grant at the account's next grant id,
-  under the account's current generation, with its full cap remaining.
+  under the account's current generation, with its full cap remaining
+  and its first period starting at the issue time.
 - **Spend.** The grantee moves funds out of the vault. Each spend lowers
-  the remaining cap by the amount. Only a renewal raises it.
+  the remaining cap by the amount. Only a refill or a renewal raises it.
+- **Refill.** A grant with a period above zero refills its remaining
+  cap to its cap once a whole period has passed since the current
+  period started. A grant with a period of zero never refills.
 - **Call.** Under a call grant the grantee calls a listed program with
   the grant vault as signer. Each call lowers the remaining cap by the
   net outflow of the grant's mint from the grant vault.
 - **Renew.** A device gives a live grant, expired or not, new caps, a
-  new expiry, new recipients and new programs, and sets its remaining
-  cap to the new cap. The grant keeps its id, grantee, mint, generation
+  new period, a new expiry, new recipients and new programs, sets its
+  remaining cap to the new cap and starts a new period at the renewal
+  time. The grant keeps its id, grantee, mint, generation
   and grant vault, and stays a transfer grant or a call grant. A revoked
   grant cannot be renewed.
 - **Live.** A grant is live while its generation equals the account's
@@ -124,6 +130,8 @@ a call grant or the reverse, a device closes it and issues a new one.
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
 | Per call cap and cap at issue or renewal | Greater than zero. The per call cap must not exceed the cap |
+| Period at issue or renewal | 0, which never refills, or at least 60 seconds |
+| Refill | Before a spend or a call checks the caps, when the period is above zero and the current unix timestamp is at or after `last_reset + period`: the remaining cap is set to the cap and `last_reset` advances by `period * ((now - last_reset) / period)`, the whole periods passed. Unused cap does not carry over |
 | Expiry at issue or renewal | Later than the current unix timestamp |
 | Renewal | Only a live grant, expired or not. The grant keeps its grantee, mint and kind: a transfer grant renews with no programs, a call grant with at least one |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |

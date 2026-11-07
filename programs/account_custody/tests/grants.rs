@@ -1,0 +1,367 @@
+//! Tests for issuing, closing and revoking grants.
+
+mod common;
+
+use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_RECIPIENTS};
+use anchor_lang::{error::ErrorCode, prelude::Pubkey};
+use common::*;
+use litesvm::LiteSVM;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+/// Seconds between issuance and the expiry of the test grants.
+const LIFETIME: i64 = 3_600;
+
+/// An account with two devices.
+struct Fixture {
+    /// Owner, also the first device.
+    owner: Keypair,
+    /// Device that is not the owner.
+    second_device: Keypair,
+    /// Address of the account.
+    address: Pubkey,
+    /// Vault of the account.
+    vault: Pubkey,
+}
+
+/// Creates an account controlled by its owner and a second device.
+fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
+    let owner = funded_keypair(svm);
+    let second_device = funded_keypair(svm);
+    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()]);
+    let (vault, _) = vault_pda(&address);
+    Fixture {
+        owner,
+        second_device,
+        address,
+        vault,
+    }
+}
+
+/// Returns the terms of a SOL grant to a new grantee that expires after [`LIFETIME`].
+fn sol_params(svm: &LiteSVM) -> IssueGrantParams {
+    IssueGrantParams {
+        grantee: Pubkey::new_unique(),
+        mint: None,
+        per_call_cap: 100,
+        cap: 1_000,
+        expires_at: now(svm) + LIFETIME,
+        recipients: vec![],
+    }
+}
+
+#[test]
+fn issues_grant_with_every_field() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let ix = revoke_all_grants_ix(&fixture.owner.pubkey(), &fixture.address);
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("revoke_all_grants failed");
+    let payer = funded_keypair(&mut svm);
+    let params = IssueGrantParams {
+        grantee: Pubkey::new_unique(),
+        mint: Some(Pubkey::new_unique()),
+        per_call_cap: 250,
+        cap: 100,
+        expires_at: now(&svm) + LIFETIME,
+        recipients: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+    };
+    let ix = issue_grant_ix(
+        &fixture.second_device.pubkey(),
+        &payer.pubkey(),
+        &fixture.address,
+        0,
+        params.clone(),
+    );
+    let device_balance = balance(&svm, &fixture.second_device.pubkey());
+
+    send(&mut svm, &[ix], &payer, &[&fixture.second_device]).expect("issue_grant failed");
+
+    let (address, bump) = grant_pda(&fixture.address, 0);
+    let grant: Grant = fetch(&svm, &address);
+    assert_eq!(grant.account, fixture.address);
+    assert_eq!(grant.id, 0);
+    assert_eq!(grant.grantee, params.grantee);
+    assert_eq!(grant.generation, 1);
+    assert_eq!(grant.mint, params.mint);
+    assert_eq!(grant.per_call_cap, params.per_call_cap);
+    assert_eq!(grant.remaining, params.cap);
+    assert_eq!(grant.expires_at, params.expires_at);
+    assert_eq!(grant.recipients, params.recipients);
+    assert_eq!(grant.bump, bump);
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    assert_eq!(account.next_grant_id, 1);
+    assert_eq!(
+        balance(&svm, &fixture.second_device.pubkey()),
+        device_balance
+    );
+}
+
+#[test]
+fn issues_grants_at_increasing_ids() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let first_params = sol_params(&svm);
+    let second_params = sol_params(&svm);
+
+    let first = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        first_params.clone(),
+    );
+    let second = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        1,
+        second_params.clone(),
+    );
+
+    let first: Grant = fetch(&svm, &first);
+    let second: Grant = fetch(&svm, &second);
+    assert_eq!((first.id, first.grantee), (0, first_params.grantee));
+    assert_eq!((second.id, second.grantee), (1, second_params.grantee));
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    assert_eq!(account.next_grant_id, 2);
+}
+
+#[test]
+fn accepts_max_recipients() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        recipients: (0..MAX_RECIPIENTS).map(|_| Pubkey::new_unique()).collect(),
+        ..sol_params(&svm)
+    };
+
+    let address = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        params.clone(),
+    );
+
+    let grant: Grant = fetch(&svm, &address);
+    assert_eq!(grant.recipients, params.recipients);
+}
+
+#[test]
+fn rejects_stranger_issuing_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let stranger = funded_keypair(&mut svm);
+    let ix = issue_grant_ix(
+        &stranger.pubkey(),
+        &stranger.pubkey(),
+        &fixture.address,
+        0,
+        sol_params(&svm),
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[]),
+        CustodyError::NotDevice,
+    );
+}
+
+#[test]
+fn rejects_zero_per_call_cap() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        per_call_cap: 0,
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::InvalidCap,
+    );
+}
+
+#[test]
+fn rejects_zero_cap() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        cap: 0,
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::InvalidCap,
+    );
+}
+
+#[test]
+fn rejects_expiry_not_in_future() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        expires_at: now(&svm),
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::InvalidExpiry,
+    );
+}
+
+#[test]
+fn rejects_too_many_recipients() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        recipients: (0..=MAX_RECIPIENTS).map(|_| Pubkey::new_unique()).collect(),
+        ..sol_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::TooManyRecipients,
+    );
+}
+
+#[test]
+fn closes_live_grant_and_refunds_vault() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+    let rent = balance(&svm, &grant);
+    let ix = close_grant_ix(&fixture.second_device.pubkey(), &fixture.address, &grant);
+
+    send(&mut svm, &[ix], &fixture.second_device, &[]).expect("close_grant failed");
+
+    assert_eq!(balance(&svm, &grant), 0);
+    assert_eq!(balance(&svm, &fixture.vault), rent);
+}
+
+#[test]
+fn closes_revoked_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+    let rent = balance(&svm, &grant);
+    let ix = revoke_all_grants_ix(&fixture.owner.pubkey(), &fixture.address);
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("revoke_all_grants failed");
+    let ix = close_grant_ix(&fixture.owner.pubkey(), &fixture.address, &grant);
+
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("close_grant failed");
+
+    assert_eq!(balance(&svm, &grant), 0);
+    assert_eq!(balance(&svm, &fixture.vault), rent);
+}
+
+#[test]
+fn closes_expired_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let expires_at = params.expires_at;
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+    let rent = balance(&svm, &grant);
+    warp_to(&mut svm, expires_at + 1);
+    let ix = close_grant_ix(&fixture.owner.pubkey(), &fixture.address, &grant);
+
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("close_grant failed");
+
+    assert_eq!(balance(&svm, &grant), 0);
+    assert_eq!(balance(&svm, &fixture.vault), rent);
+}
+
+#[test]
+fn rejects_stranger_closing_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+    let stranger = funded_keypair(&mut svm);
+    let ix = close_grant_ix(&stranger.pubkey(), &fixture.address, &grant);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[]),
+        CustodyError::NotDevice,
+    );
+    assert!(svm.get_account(&grant).is_some());
+}
+
+#[test]
+fn rejects_grant_of_another_account() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let other = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &other.owner, &other.address, 0, params);
+    let ix = close_grant_ix(&fixture.owner.pubkey(), &fixture.address, &grant);
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        ErrorCode::ConstraintHasOne,
+    );
+    assert!(svm.get_account(&grant).is_some());
+}
+
+#[test]
+fn revoke_all_grants_raises_generation() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+    let ix = revoke_all_grants_ix(&fixture.second_device.pubkey(), &fixture.address);
+
+    send(&mut svm, &[ix], &fixture.second_device, &[]).expect("revoke_all_grants failed");
+
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    let grant: Grant = fetch(&svm, &grant);
+    assert_eq!(account.generation, 1);
+    assert!(!grant.is_live(&account, now(&svm)));
+}
+
+#[test]
+fn rejects_stranger_revoking_grants() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let stranger = funded_keypair(&mut svm);
+    let ix = revoke_all_grants_ix(&stranger.pubkey(), &fixture.address);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[]),
+        CustodyError::NotDevice,
+    );
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    assert_eq!(account.generation, 0);
+}

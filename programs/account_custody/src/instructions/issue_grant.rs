@@ -1,0 +1,94 @@
+//! Issues a grant that lets an agent key spend from an account vault.
+
+use anchor_lang::prelude::*;
+
+use crate::{
+    constants::{ACCOUNT_SEED, GRANT_SEED, MAX_RECIPIENTS},
+    errors::CustodyError,
+    state::{CustodyAccount, Grant},
+};
+
+/// Terms of a new grant.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct IssueGrantParams {
+    /// Key allowed to spend under the grant.
+    pub grantee: Pubkey,
+    /// Mint of the granted SPL token, or `None` for SOL.
+    pub mint: Option<Pubkey>,
+    /// Maximum amount a single spend can move.
+    pub per_call_cap: u64,
+    /// Total amount the grant allows to spend.
+    pub cap: u64,
+    /// Unix timestamp after which the grant can no longer be spent.
+    pub expires_at: i64,
+    /// Allowed recipients. Empty allows any recipient.
+    pub recipients: Vec<Pubkey>,
+}
+
+/// Accounts of the `issue_grant` instruction.
+#[derive(Accounts)]
+pub struct IssueGrant<'info> {
+    /// A device of the account.
+    pub device: Signer<'info>,
+    /// Pays the rent of the new grant. May differ from the device.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// The account the grant spends from.
+    #[account(
+        mut,
+        seeds = [ACCOUNT_SEED, account.owner.as_ref()],
+        bump = account.bump,
+        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice
+    )]
+    pub account: Account<'info, CustodyAccount>,
+    /// The new grant, at the account's next grant id.
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Grant::INIT_SPACE,
+        seeds = [GRANT_SEED, account.key().as_ref(), &account.next_grant_id.to_le_bytes()],
+        bump
+    )]
+    pub grant: Account<'info, Grant>,
+    /// System program, used to create the grant.
+    pub system_program: Program<'info, System>,
+}
+
+/// Creates the grant under the current generation with its full cap remaining.
+///
+/// Both caps must be greater than zero, the expiry must be in the future and
+/// the recipient list can hold at most [`MAX_RECIPIENTS`] keys.
+pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
+    require!(
+        params.per_call_cap > 0 && params.cap > 0,
+        CustodyError::InvalidCap
+    );
+    require!(
+        params.expires_at > Clock::get()?.unix_timestamp,
+        CustodyError::InvalidExpiry
+    );
+    require!(
+        params.recipients.len() <= MAX_RECIPIENTS,
+        CustodyError::TooManyRecipients
+    );
+
+    let account = &mut ctx.accounts.account;
+    ctx.accounts.grant.set_inner(Grant {
+        account: account.key(),
+        id: account.next_grant_id,
+        grantee: params.grantee,
+        generation: account.generation,
+        mint: params.mint,
+        per_call_cap: params.per_call_cap,
+        remaining: params.cap,
+        expires_at: params.expires_at,
+        recipients: params.recipients,
+        bump: ctx.bumps.grant,
+    });
+    account.next_grant_id = account
+        .next_grant_id
+        .checked_add(1)
+        .ok_or(CustodyError::Overflow)?;
+
+    Ok(())
+}

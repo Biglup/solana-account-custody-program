@@ -1,8 +1,8 @@
 //! Smart accounts for AI agents.
 //!
 //! Each user owns one permanent account: a vault address that anyone can
-//! deposit SOL or SPL tokens to, controlled by up to eight device keys with
-//! full authority. Devices issue grants that let agent keys move one asset
+//! deposit SOL or SPL tokens to, controlled by up to [`MAX_DEVICES`] device
+//! keys with full authority. Devices issue grants that let agent keys move one asset
 //! out of the vault within a per call cap, a remaining cap, an expiry and an
 //! optional recipient list.
 
@@ -44,5 +44,23 @@ pub mod account_custody {
     /// account of the same mint. Any device may sign.
     pub fn withdraw_token(ctx: Context<WithdrawToken>, amount: u64) -> Result<()> {
         instructions::withdraw_token::handle_withdraw_token(ctx, amount)
+    }
+
+    /// Issues a grant that lets `params.grantee` spend one asset from the
+    /// vault. Any device may sign.
+    pub fn issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
+        instructions::issue_grant::handle_issue_grant(ctx, params)
+    }
+
+    /// Closes a grant of the account, live or dead, and returns its rent to
+    /// the vault. Any device may sign.
+    pub fn close_grant(ctx: Context<CloseGrant>) -> Result<()> {
+        instructions::close_grant::handle_close_grant(ctx)
+    }
+
+    /// Revokes every grant of the account by raising its generation. Any
+    /// device may sign.
+    pub fn revoke_all_grants(ctx: Context<RevokeAllGrants>) -> Result<()> {
+        instructions::revoke_all_grants::handle_revoke_all_grants(ctx)
     }
 }

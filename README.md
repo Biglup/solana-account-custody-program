@@ -18,7 +18,8 @@ Any device has full authority over the account. An agent holds a grant:
 a permission for one grantee key to move one asset, SOL or one token
 mint, out of the vault. A grant is bounded by a per call cap, a remaining cap,
 an expiry and a recipient list. The program checks the grant on every
-spend. Any device can close one grant, or revoke every grant at once.
+spend. Any device can renew or close one grant, or revoke every grant
+at once.
 
 A grant is one of two kinds. A transfer grant lets the agent transfer
 funds from the vault to a recipient. A call grant is a token grant that
@@ -35,9 +36,9 @@ everything its grant vault holds, including positions it owns.
   account address is derived from it. Afterwards it is one device like
   any other, and a device can remove it.
 - **Any device.** Withdraws SOL and tokens to any destination, replaces
-  the devices, issues and closes grants, revokes every grant, funds and
-  sweeps grant vaults, and calls any program with a grant vault as
-  signer.
+  the devices, issues, renews and closes grants, revokes every grant,
+  funds and sweeps grant vaults, and calls any program with a grant
+  vault as signer.
 - **Grantee.** Spends, or calls under a call grant, within its grant's
   bounds while the grant is live and unexpired.
 - **Payer.** Pays the rent of a new account, grant or grant vault token
@@ -101,6 +102,7 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 | `withdraw_sol` | Any device | Transfers lamports from the vault to any address. |
 | `withdraw_token` | Any device | Transfers tokens from the vault's associated token account to any token account of the same mint. |
 | `issue_grant` | Any device and payer | Creates a grant at the account's next grant id, under the current generation. |
+| `renew_grant` | Any device | Replaces a live grant's caps, expiry, recipients and programs and sets its remaining cap to the new cap. The grant may be expired. It keeps its id, grantee, mint and generation, and stays a transfer grant or a call grant. |
 | `close_grant` | Any device | Closes a grant, live or dead, and moves its rent to the vault. |
 | `revoke_all_grants` | Any device | Raises the account's generation, which kills every grant issued before. |
 | `spend_sol` | Grantee | Transfers lamports from the vault to a system account under a SOL transfer grant. |

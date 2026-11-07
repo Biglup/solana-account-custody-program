@@ -3,7 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS},
+    constants::{FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS},
     errors::CustodyError,
 };
 
@@ -82,6 +82,46 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Checks the terms of a grant issued or renewed at unix timestamp
+    /// `now`, with its full cap remaining.
+    ///
+    /// The per call cap must be greater than zero and at most the remaining
+    /// cap, the expiry in the future and the recipients at most
+    /// [`MAX_RECIPIENTS`] distinct keys. The programs must be at most
+    /// [`MAX_PROGRAMS`] distinct keys, none of them in
+    /// [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
+    pub fn check_terms(&self, now: i64) -> Result<()> {
+        require!(
+            self.per_call_cap > 0 && self.per_call_cap <= self.remaining,
+            CustodyError::InvalidCap
+        );
+        require!(self.expires_at > now, CustodyError::InvalidExpiry);
+        require!(
+            self.recipients.len() <= MAX_RECIPIENTS,
+            CustodyError::TooManyRecipients
+        );
+        require!(
+            is_distinct(&self.recipients),
+            CustodyError::DuplicateRecipient
+        );
+        require!(
+            self.programs.len() <= MAX_PROGRAMS,
+            CustodyError::TooManyPrograms
+        );
+        require!(is_distinct(&self.programs), CustodyError::DuplicateProgram);
+        require!(
+            self.programs.is_empty() || self.mint.is_some(),
+            CustodyError::CallsNeedTokenGrant
+        );
+        require!(
+            self.programs
+                .iter()
+                .all(|program| !FORBIDDEN_PROGRAMS.contains(program)),
+            CustodyError::ForbiddenProgram
+        );
+        Ok(())
+    }
+
     /// Checks that the grant is live under `account` and not expired at unix
     /// timestamp `now`.
     pub fn check_live(&self, account: &CustodyAccount, now: i64) -> Result<()> {

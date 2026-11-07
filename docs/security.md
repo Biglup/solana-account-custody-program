@@ -54,7 +54,8 @@ Tests: `attack_missing_signer_owner_on_create_account`,
 `attack_missing_signer_grantee_on_spend_sol`,
 `attack_missing_signer_grantee_on_spend_token`, `rejects_stranger`,
 `rejects_stranger_sol_withdrawal`, `rejects_stranger_token_withdrawal`,
-`rejects_stranger_issuing_grant`, `rejects_stranger_closing_grant`,
+`rejects_stranger_issuing_grant`, `rejects_stranger_renewing_grant`,
+`rejects_stranger_closing_grant`,
 `rejects_stranger_revoking_grants`, `rejects_stranger_spending_sol`,
 `rejects_stranger_spending_tokens`, `rejects_device_spending_under_grant`,
 `removed_device_loses_authority`, `removed_device_cannot_withdraw`, and
@@ -81,6 +82,8 @@ cannot be one the attacker placed elsewhere. A grant is checked with
 A grant is not checked against its seeds, and need not be. Only
 `issue_grant` writes `Grant` data, and it always writes at the PDA of
 the account's `next_grant_id`. A spend writes only `remaining`.
+`renew_grant` writes only the caps, expiry, recipients and programs of a
+grant that already passed these checks, never its `account` or `id`.
 `close_grant` moves the rent out, assigns the account to the system
 program and shrinks its data to zero, so a closed grant is no longer a
 program owned `Grant`. Every program owned `Grant` therefore sits at its
@@ -94,7 +97,8 @@ Tests: `attack_account_substitution_other_users_account`,
 `attack_grant_substitution_token_grant_of_another_account`,
 `attack_grant_substitution_fake_grant_owned_by_another_program`,
 `attack_type_confusion_grant_as_account_and_account_as_grant`, and
-`rejects_grant_of_another_account` in
+`rejects_grant_of_another_account` and
+`rejects_renewing_grant_of_another_account` in
 [grants.rs](../programs/account_custody/tests/grants.rs) and
 [spend.rs](../programs/account_custody/tests/spend.rs).
 
@@ -263,6 +267,36 @@ random caps and sequences of amounts. `total_spent_never_exceeds_cap`,
 check `Grant::spend` directly. `spend_sol_sequence_follows_rules` sends
 real `spend_sol` transactions and checks that the vault and the
 remaining cap move by the accepted total.
+
+## Grant renewal
+
+Attack. Renew a grant without being a device, renew another account's
+grant, or revive a grant killed by `revoke_all_grants`. Renew a grant
+with terms `issue_grant` would refuse, such as a forbidden program or an
+expiry in the past. Renew a transfer grant into a call grant, or a call
+grant into a transfer grant, or move a grant to another grantee or
+asset.
+
+Mitigation. `renew_grant` needs a device (`NotDevice`), a grant of this
+account (`ConstraintHasOne`) and a grant under the account's current
+generation (`GrantDead`), so a revocation is final. The new terms pass
+the same `Grant::check_terms` as at issue. A non empty program list is
+accepted only on a call grant and an empty one only on a transfer grant
+(`GrantKindChanged`). The grantee and the mint are not parameters, so
+they never change. A rejected renewal changes nothing.
+
+A renewal sets `remaining` to the new cap, whatever the grantee spent
+before. The new cap is what the device allows from the renewal on.
+
+Tests, in [grants.rs](../programs/account_custody/tests/grants.rs):
+`renew_extends_expiry_and_resets_remaining`, `renews_expired_grant`,
+`renews_call_grant_with_other_programs`,
+`rejects_stranger_renewing_grant`, `rejects_renewing_revoked_grant`,
+`rejects_renewing_grant_of_another_account`,
+`rejects_renewal_with_expiry_not_in_future`,
+`rejects_renewal_listing_forbidden_program`,
+`rejects_renewal_turning_transfer_grant_into_call_grant`,
+`rejects_renewal_turning_call_grant_into_transfer_grant`.
 
 ## Calls
 
@@ -495,7 +529,6 @@ Tests: `creates_account_paid_by_separate_payer`,
   `withdraws_whole_vault_balance`,
   `rejects_withdrawal_leaving_vault_below_rent_exemption`,
   `rejects_withdrawal_below_rent_exemption_to_new_address`.
-- **No in-place renewal.** A device closes a grant and issues a new one.
 - **The mint is not checked at issue.** `issue_grant` accepts any key as
   the mint. A grant for a key that is not a mint of SPL Token or
   Token-2022 can never be spent.

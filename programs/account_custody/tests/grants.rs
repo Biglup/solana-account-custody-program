@@ -1,9 +1,12 @@
-//! Tests for issuing, closing and revoking grants.
+//! Tests for issuing, renewing, closing and revoking grants.
+
+#![allow(clippy::result_large_err)]
 
 mod common;
 
 use account_custody::{
-    CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_PROGRAMS, MAX_RECIPIENTS,
+    CustodyAccount, CustodyError, Grant, IssueGrantParams, RenewGrantParams, MAX_PROGRAMS,
+    MAX_RECIPIENTS,
 };
 use anchor_lang::{
     error::ErrorCode,
@@ -13,7 +16,8 @@ use anchor_lang::{
 };
 use anchor_spl::{associated_token, token, token_2022};
 use common::*;
-use litesvm::LiteSVM;
+use litesvm::{types::TransactionResult, LiteSVM};
+use solana_keypair::Keypair;
 use solana_signer::Signer;
 
 /// Seconds between issuance and the expiry of the test grants.
@@ -38,6 +42,38 @@ fn token_params(svm: &LiteSVM) -> IssueGrantParams {
         mint: Some(Pubkey::new_unique()),
         ..sol_params(svm)
     }
+}
+
+/// Returns the terms of a call grant of a new mint listing one new program.
+fn call_params(svm: &LiteSVM) -> IssueGrantParams {
+    IssueGrantParams {
+        programs: vec![Pubkey::new_unique()],
+        ..token_params(svm)
+    }
+}
+
+/// Returns renewal terms of a transfer grant with higher caps, one listed
+/// recipient and an expiry twice [`LIFETIME`] from now.
+fn renew_params(svm: &LiteSVM) -> RenewGrantParams {
+    RenewGrantParams {
+        per_call_cap: 200,
+        cap: 2_000,
+        expires_at: now(svm) + 2 * LIFETIME,
+        recipients: vec![Pubkey::new_unique()],
+        programs: vec![],
+    }
+}
+
+/// Sends a `renew_grant` of `grant` with `params` signed by `device`.
+fn renew(
+    svm: &mut LiteSVM,
+    device: &Keypair,
+    account: &Pubkey,
+    grant: &Pubkey,
+    params: RenewGrantParams,
+) -> TransactionResult {
+    let ix = renew_grant_ix(&device.pubkey(), account, grant, params);
+    send(svm, &[ix], device, &[])
 }
 
 #[test]
@@ -459,6 +495,247 @@ fn rejects_every_forbidden_program() {
         );
     }
     assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
+}
+
+#[test]
+fn renew_extends_expiry_and_resets_remaining() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let grantee = funded_keypair(&mut svm);
+    let issued = IssueGrantParams {
+        grantee: grantee.pubkey(),
+        ..sol_params(&svm)
+    };
+    let grant = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        issued.clone(),
+    );
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, FUNDED_LAMPORTS / 2);
+    let ix = spend_sol_ix(
+        &grantee.pubkey(),
+        &fixture.address,
+        &grant,
+        &depositor.pubkey(),
+        issued.per_call_cap,
+    );
+    send(&mut svm, &[ix], &grantee, &[]).expect("spend_sol failed");
+    let params = renew_params(&svm);
+
+    renew(
+        &mut svm,
+        &fixture.second_device,
+        &fixture.address,
+        &grant,
+        params.clone(),
+    )
+    .expect("renew_grant failed");
+
+    let (_, bump) = grant_pda(&fixture.address, 0);
+    let grant: Grant = fetch(&svm, &grant);
+    assert_eq!(grant.account, fixture.address);
+    assert_eq!(grant.id, 0);
+    assert_eq!(grant.grantee, grantee.pubkey());
+    assert_eq!(grant.generation, 0);
+    assert_eq!(grant.mint, None);
+    assert_eq!(grant.per_call_cap, params.per_call_cap);
+    assert_eq!(grant.remaining, params.cap);
+    assert_eq!(grant.expires_at, params.expires_at);
+    assert_eq!(grant.recipients, params.recipients);
+    assert_eq!(grant.programs, params.programs);
+    assert_eq!(grant.bump, bump);
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    assert_eq!(account.next_grant_id, 1);
+}
+
+#[test]
+fn renews_expired_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = token_params(&svm);
+    let grant = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        issued.clone(),
+    );
+    warp_to(&mut svm, issued.expires_at + 1);
+    let params = renew_params(&svm);
+
+    renew(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        &grant,
+        params.clone(),
+    )
+    .expect("renew_grant failed");
+
+    let grant: Grant = fetch(&svm, &grant);
+    assert_eq!(grant.mint, issued.mint);
+    assert_eq!(grant.remaining, params.cap);
+    assert_eq!(grant.expires_at, params.expires_at);
+    assert!(grant.expires_at > now(&svm));
+}
+
+#[test]
+fn renews_call_grant_with_other_programs() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = call_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let params = RenewGrantParams {
+        programs: (0..MAX_PROGRAMS).map(|_| Pubkey::new_unique()).collect(),
+        ..renew_params(&svm)
+    };
+
+    renew(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        &grant,
+        params.clone(),
+    )
+    .expect("renew_grant failed");
+
+    let grant: Grant = fetch(&svm, &grant);
+    assert_eq!(grant.programs, params.programs);
+}
+
+#[test]
+fn rejects_stranger_renewing_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let stranger = funded_keypair(&mut svm);
+    let params = renew_params(&svm);
+
+    assert_custody_error(
+        renew(&mut svm, &stranger, &fixture.address, &grant, params),
+        CustodyError::NotDevice,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewing_revoked_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let ix = revoke_all_grants_ix(&fixture.owner.pubkey(), &fixture.address);
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("revoke_all_grants failed");
+    let before = svm.get_account(&grant);
+    let params = renew_params(&svm);
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::GrantDead,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewing_grant_of_another_account() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let other = account_with_two_devices(&mut svm);
+    let issued = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &other.owner, &other.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = renew_params(&svm);
+
+    assert_anchor_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        ErrorCode::ConstraintHasOne,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_with_expiry_not_in_future() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = sol_params(&svm);
+    let grant = issue_grant(
+        &mut svm,
+        &fixture.owner,
+        &fixture.address,
+        0,
+        issued.clone(),
+    );
+    warp_to(&mut svm, issued.expires_at + 1);
+    let before = svm.get_account(&grant);
+    let params = RenewGrantParams {
+        expires_at: now(&svm),
+        ..renew_params(&svm)
+    };
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::InvalidExpiry,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_listing_forbidden_program() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = call_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = RenewGrantParams {
+        programs: vec![Pubkey::new_unique(), token::ID],
+        ..renew_params(&svm)
+    };
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::ForbiddenProgram,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_turning_transfer_grant_into_call_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = token_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = RenewGrantParams {
+        programs: vec![Pubkey::new_unique()],
+        ..renew_params(&svm)
+    };
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::GrantKindChanged,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_turning_call_grant_into_transfer_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = call_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = renew_params(&svm);
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::GrantKindChanged,
+    );
+    assert_eq!(svm.get_account(&grant), before);
 }
 
 #[test]

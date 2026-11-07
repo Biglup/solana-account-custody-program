@@ -1,6 +1,6 @@
 # Design
 
-The program is one Anchor program with thirteen instructions. It stores
+The program is one Anchor program with fourteen instructions. It stores
 two kinds of account and signs for two more, the vault and the grant
 vaults. This document describes them, the checks each instruction makes,
 and how the design maps to the Cardano contract. Terms are defined in
@@ -70,6 +70,7 @@ checks it against the account's vault seeds and stored vault bump.
 | `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
 | `withdraw_token` | Device | Signer is a device; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
 | `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation and raises `next_grant_id` |
+| `renew_grant` | Device | Signer is a device; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `expires_at`, `recipients` and `programs`, and sets `remaining` to the new cap |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
@@ -79,12 +80,23 @@ checks it against the account's vault seeds and stored vault bump.
 | `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
 | `device_call` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
 
-`issue_grant` checks the program list after the recipients, in this
-order: at most `MAX_PROGRAMS` entries (`TooManyPrograms`), no duplicates
-(`DuplicateProgram`), a non empty list only on a token grant
-(`CallsNeedTokenGrant`), and no entry in `FORBIDDEN_PROGRAMS`
-(`ForbiddenProgram`). Both constants are in
+`issue_grant` and `renew_grant` check the new terms with the same rules,
+`Grant::check_terms`, in this order: both caps greater than zero and the
+per call cap at most the cap (`InvalidCap`), expiry in the future
+(`InvalidExpiry`), at most `MAX_RECIPIENTS` recipients
+(`TooManyRecipients`), no duplicate recipient (`DuplicateRecipient`),
+at most `MAX_PROGRAMS` programs (`TooManyPrograms`), no duplicate
+program (`DuplicateProgram`), a non empty program list only on a token
+grant (`CallsNeedTokenGrant`), and no program in `FORBIDDEN_PROGRAMS`
+(`ForbiddenProgram`). The constants are in
 [constants.rs](../programs/account_custody/src/constants.rs).
+
+`renew_grant` accepts an expired grant but not a dead one. It never
+changes the grant's `account`, `id`, `grantee`, `generation`, `mint` or
+bump, so the grant keeps its address and its grant vault. It refuses new
+terms that would turn a transfer grant into a call grant or the reverse
+(`GrantKindChanged`), checked before the issue rules. The new cap
+replaces `remaining` whatever was spent before.
 
 A grant with a non empty `programs` list is a call grant. `spend_sol`
 and `spend_token` refuse it (`CallGrantCannotTransfer`), so its agent
@@ -250,7 +262,7 @@ balances.
 
 A `Grant` is passed as `Account<Grant>` with `has_one = account`.
 Anchor checks its owner and discriminator. It is not checked against
-its seeds on a spend, a call, a fund or a close.
+its seeds on a spend, a call, a fund, a renewal or a close.
 [Security](security.md#grant-and-account-substitution) explains why
 this is sufficient.
 
@@ -297,4 +309,4 @@ What is dropped, and why:
   to accounts instead of consuming UTxOs, so none are needed.
 
 The program leaves out confidential transfers, passkey (secp256r1)
-devices, staking and in-place grant renewal.
+devices and staking.

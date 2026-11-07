@@ -64,6 +64,10 @@ fn issues_grant_with_every_field() {
     let account: CustodyAccount = fetch(&svm, &fixture.address);
     assert_eq!(account.next_grant_id, 1);
     assert_eq!(
+        account.devices,
+        vec![fixture.owner.pubkey(), fixture.second_device.pubkey()]
+    );
+    assert_eq!(
         balance(&svm, &fixture.second_device.pubkey()),
         device_balance
     );

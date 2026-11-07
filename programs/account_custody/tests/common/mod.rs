@@ -11,13 +11,23 @@ use account_custody::{
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
     prelude::Pubkey,
-    solana_program::instruction::{error::InstructionError, Instruction},
+    solana_program::{
+        instruction::{error::InstructionError, Instruction},
+        program_pack::Pack,
+    },
     system_program, AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas,
+};
+use anchor_spl::token_2022::{
+    spl_token_2022::instruction as token_2022_instruction, ID as TOKEN_2022_PROGRAM_ID,
 };
 use litesvm::{types::TransactionResult, LiteSVM};
 use litesvm_token::{
     get_spl_account,
-    spl_token::{state::Account as TokenAccount, ID as TOKEN_PROGRAM_ID},
+    spl_token::{
+        error::TokenError,
+        state::{Account as TokenAccount, Mint},
+        ID as TOKEN_PROGRAM_ID,
+    },
 };
 use solana_clock::Clock;
 use solana_keypair::Keypair;
@@ -398,6 +408,57 @@ pub fn deposit_tokens(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pubkey
     (mint, vault_ata)
 }
 
+/// Creates the Token-2022 associated token account of `owner` for `mint`.
+pub fn create_ata_2022(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Pubkey {
+    litesvm_token::CreateAssociatedTokenAccount::new(svm, payer, mint)
+        .owner(owner)
+        .token_program_id(&TOKEN_2022_PROGRAM_ID)
+        .send()
+        .expect("create Token-2022 associated token account failed")
+}
+
+/// Creates a Token-2022 mint and deposits `amount` of it to the Token-2022
+/// associated token account of `vault`.
+///
+/// Returns the mint and the vault token account.
+pub fn deposit_token_2022(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pubkey, Pubkey) {
+    let issuer = funded_keypair(svm);
+    let mint = Keypair::new();
+    let create = solana_system_interface::instruction::create_account(
+        &issuer.pubkey(),
+        &mint.pubkey(),
+        svm.minimum_balance_for_rent_exemption(Mint::LEN),
+        Mint::LEN as u64,
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    let initialize = token_2022_instruction::initialize_mint2(
+        &TOKEN_2022_PROGRAM_ID,
+        &mint.pubkey(),
+        &issuer.pubkey(),
+        None,
+        6,
+    )
+    .expect("initialize Token-2022 mint failed");
+    send(svm, &[create, initialize], &issuer, &[&mint]).expect("create Token-2022 mint failed");
+    let vault_ata = create_ata_2022(svm, &issuer, &mint.pubkey(), vault);
+    let mint_to = token_2022_instruction::mint_to(
+        &TOKEN_2022_PROGRAM_ID,
+        &mint.pubkey(),
+        &vault_ata,
+        &issuer.pubkey(),
+        &[],
+        amount,
+    )
+    .expect("Token-2022 mint to failed");
+    send(svm, &[mint_to], &issuer, &[]).expect("Token-2022 mint to failed");
+    (mint.pubkey(), vault_ata)
+}
+
 /// Returns the token amount held by `token_account`.
 pub fn token_balance(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
     get_spl_account::<TokenAccount>(svm, token_account)
@@ -430,6 +491,39 @@ pub fn assert_anchor_error(result: TransactionResult, expected: ErrorCode) {
 /// Asserts that `result` failed with the system program error `expected`.
 pub fn assert_system_error(result: TransactionResult, expected: SystemError) {
     assert_error_code(result, expected as u32);
+}
+
+/// Asserts that `result` failed with the SPL Token program error `expected`.
+pub fn assert_token_error(result: TransactionResult, expected: TokenError) {
+    assert_error_code(result, expected as u32);
+}
+
+/// Asserts that `result` failed with the transaction level error `expected`.
+pub fn assert_transaction_error(result: TransactionResult, expected: TransactionError) {
+    match result {
+        Err(failed) => assert_eq!(
+            failed.err, expected,
+            "unexpected error: {:#?}",
+            failed.meta.logs
+        ),
+        Ok(meta) => panic!(
+            "expected {expected:?}, transaction succeeded: {:#?}",
+            meta.logs
+        ),
+    }
+}
+
+/// Returns the index of `address` among the account keys of a transaction
+/// of `ixs` paid by `payer`.
+pub fn account_index(ixs: &[Instruction], payer: &Pubkey, address: &Pubkey) -> u8 {
+    let tx = Transaction::new_with_payer(ixs, Some(payer));
+    let index = tx
+        .message
+        .account_keys
+        .iter()
+        .position(|key| key == address)
+        .expect("address not in transaction");
+    u8::try_from(index).expect("account index out of range")
 }
 
 /// Asserts that `result` failed with the custom error `code`.

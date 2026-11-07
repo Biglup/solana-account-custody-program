@@ -127,32 +127,6 @@ checked in, so a fresh checkout generates one that does not match.
 
 The program id is `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`.
 
-## Relation to the Cardano contract
-
-The [Cardano account custody contract](https://github.com/Biglup/cardano-account-custody-contract)
-is an Aiken smart account for AI agents. This program ports its account
-model:
-
-| Cardano | Solana |
-| --- | --- |
-| Account script address | Vault PDA |
-| Control UTxO and account state | `CustodyAccount` |
-| Grant UTxO | `Grant` |
-| Generation that kills older grants | `generation`, raised by `revoke_all_grants` |
-| Revoke and sweep a grant | `close_grant` |
-| Fee sponsor | Payer |
-
-The Cardano contract runs its rules in a replaceable logic validator. This
-program has no per account logic; its instructions are the rules.
-
-v1 leaves out:
-
-- Contract calls. A grant only transfers funds.
-- Token-2022 mints.
-- Passkey (secp256r1) devices.
-- Staking.
-- In-place grant renewal. A device closes the grant and issues a new one.
-
 ## License
 
 [Apache-2.0](LICENSE)

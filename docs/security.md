@@ -222,8 +222,9 @@ remaining cap move by the accepted total.
 
 Attack. Under a call grant, call a listed program that takes more of the
 grant's mint than the caps allow, takes lamports or another mint, or
-changes a token account's owner, delegate or close authority. Make the
-vault sign a call. Reach another grant's grant vault, for example to
+changes a token account's owner, delegate or close authority. Assign the
+grant vault to another program or allocate it data. Move lamports out of
+a grant vault token account. Make the vault sign a call. Reach another grant's grant vault, for example to
 withdraw a position another grant opened. Spend a call grant with
 `spend_sol` or `spend_token`. Call back into the program from the
 target.
@@ -237,8 +238,9 @@ call `call_with_grant` checks the grant vault and its token accounts
 among the forwarded accounts as listed in [Design](design.md#calls):
 the grant vault and its token accounts must lose no lamports, keep
 their owners and authorities, and lose no tokens other than a net
-outflow of the grant's mint within both caps. A call grant cannot
-transfer (`CallGrantCannotTransfer`). The runtime refuses reentry.
+outflow of the grant's mint within both caps. `fund_grant` funds only
+call grants (`NotCallGrant`), and a call grant cannot transfer
+(`CallGrantCannotTransfer`). The runtime refuses reentry.
 
 The most a call grant's agent can lose is what its grant vault holds.
 Only tokens a device funds, or that calls bring in, are there.
@@ -250,7 +252,28 @@ Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
 `rejects_revoked_grant`, `rejects_expired_grant`,
 `call_cannot_reach_account_vault`, `call_grant_cannot_spend_tokens`,
 `call_grant_cannot_spend_sol`, `rejects_reentry_from_called_program`,
-`attack_cross_grant_position_withdrawal`.
+`attack_cross_grant_position_withdrawal`, `rejects_funding_transfer_grant`.
+In [attacks.rs](../programs/account_custody/tests/attacks.rs), each
+having the grant vault sign a hostile test exchange instruction:
+`attack_call_take_more_beyond_per_call_cap`,
+`attack_call_take_more_beyond_remaining`, `attack_call_steal_other`,
+`attack_call_approve_delegate`,
+`attack_call_approve_delegate_token_2022`,
+`attack_call_reapprove_delegate_higher`, `attack_call_set_owner`,
+`attack_call_set_close_authority`, `attack_call_close_user_account`,
+`attack_call_assign_user`, `attack_call_allocate_user`,
+`attack_call_drain_sol`, `attack_call_reenter`,
+`attack_call_readonly_token_account`,
+`attack_call_terrible_rate_loses_at_most_cap`,
+`attack_call_take_from_vault_or_other_grant_vault`,
+`attack_call_router_forward_reaches_only_grant_vault`,
+`attack_call_router_forward_bounded_by_caps`,
+`attack_call_withdraw_excess_lamports_token_2022`,
+`attack_call_sync_native_excess_lamports`. In
+[properties.rs](../programs/account_custody/tests/properties.rs),
+`call_sequence_never_loses_more_than_cap` sends random sequences of
+honest swaps and hostile calls and checks that the grant vault never
+loses more of the grant's mint than the cap.
 
 ## Arithmetic
 

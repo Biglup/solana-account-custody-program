@@ -12,7 +12,13 @@ use account_custody::CustodyAccount;
 use anchor_lang::{prelude::Pubkey, solana_program::program_option::COption};
 use common::*;
 use litesvm::LiteSVM;
-use litesvm_token::{get_spl_account, spl_token::state::Account as TokenAccount};
+use litesvm_token::{
+    create_native_mint, get_spl_account,
+    spl_token::{
+        instruction as token_instruction, native_mint, state::Account as TokenAccount,
+        ID as TOKEN_PROGRAM_ID,
+    },
+};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use test_dex::{DexError, Position, ID as TEST_DEX_ID, OVERCHARGE, RATE};
@@ -248,6 +254,20 @@ fn set_owner_hands_token_account_to_pool() {
 }
 
 #[test]
+fn set_close_authority_makes_pool_close_authority() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let ix = set_close_authority_ix(&trader.user.pubkey(), &trader.user_a);
+
+    send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("set_close_authority failed");
+
+    assert_eq!(
+        token_account(&svm, &trader.user_a).close_authority,
+        COption::Some(pool_pda())
+    );
+}
+
+#[test]
 fn close_user_account_empties_and_closes_it() {
     let mut svm = setup_with_test_dex();
     let trader = create_trader(&mut svm);
@@ -282,6 +302,61 @@ fn assign_user_hands_user_account_to_exchange() {
 }
 
 #[test]
+fn allocate_user_gives_user_account_data() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let ix = allocate_user_ix(&trader.user.pubkey(), 8);
+
+    send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("allocate_user failed");
+
+    let user = svm
+        .get_account(&trader.user.pubkey())
+        .expect("user not found");
+    assert_eq!(user.data.len(), 8);
+}
+
+#[test]
+fn withdraw_excess_lamports_moves_lamports_above_rent() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let (_, user_2022) = deposit_token_2022(&mut svm, &trader.user.pubkey(), AMOUNT);
+    let rent = balance(&svm, &user_2022);
+    transfer_sol(&mut svm, &trader.payer, &user_2022, AMOUNT);
+    let destination = funded_keypair(&mut svm).pubkey();
+    let ix = withdraw_excess_lamports_ix(&trader.user.pubkey(), &user_2022, &destination);
+
+    send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("withdraw_excess_lamports failed");
+
+    assert_eq!(balance(&svm, &user_2022), rent);
+    assert_eq!(balance(&svm, &destination), FUNDED_LAMPORTS + AMOUNT);
+    assert_eq!(token_balance(&svm, &user_2022), AMOUNT);
+}
+
+#[test]
+fn sync_native_turns_excess_lamports_into_tokens() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    create_native_mint(&mut svm);
+    let user_native = create_ata(
+        &mut svm,
+        &trader.payer,
+        &native_mint::ID,
+        &trader.user.pubkey(),
+    );
+    transfer_sol(&mut svm, &trader.payer, &user_native, AMOUNT);
+
+    send(
+        &mut svm,
+        &[sync_native_ix(&user_native)],
+        &trader.payer,
+        &[],
+    )
+    .expect("sync_native failed");
+
+    assert_eq!(token_balance(&svm, &user_native), AMOUNT);
+}
+
+#[test]
 fn drain_sol_moves_user_lamports() {
     let mut svm = setup_with_test_dex();
     let trader = create_trader(&mut svm);
@@ -311,4 +386,32 @@ fn reenter_calls_custody_program_with_user_signature() {
     let account: CustodyAccount = fetch(&svm, &account_pda(&user).0);
     assert_eq!(account.owner, user);
     assert_eq!(account.devices, vec![user]);
+}
+
+#[test]
+fn forward_calls_any_program_with_user_signature() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let transfer = token_instruction::transfer_checked(
+        &TOKEN_PROGRAM_ID,
+        &trader.user_a,
+        &trader.pool.mint_a,
+        &trader.pool.pool_a,
+        &trader.user.pubkey(),
+        &[],
+        AMOUNT,
+        6,
+    )
+    .expect("transfer instruction failed");
+
+    send(
+        &mut svm,
+        &[forward_ix(transfer)],
+        &trader.payer,
+        &[&trader.user],
+    )
+    .expect("forward failed");
+
+    assert_eq!(token_balance(&svm, &trader.user_a), USER_TOKENS - AMOUNT);
+    assert_eq!(token_balance(&svm, &trader.pool.pool_a), AMOUNT);
 }

@@ -34,9 +34,10 @@ pub struct FundGrant<'info> {
         bump = account.vault_bump
     )]
     pub vault: SystemAccount<'info>,
-    /// The token grant funded, for this mint.
+    /// The call grant funded, for this mint.
     #[account(
         has_one = account,
+        constraint = !grant.programs.is_empty() @ CustodyError::NotCallGrant,
         constraint = grant.mint == Some(mint.key()) @ CustodyError::WrongAsset
     )]
     pub grant: Account<'info, Grant>,

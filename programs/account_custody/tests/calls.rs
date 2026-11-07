@@ -108,23 +108,14 @@ fn call_params(
     }
 }
 
-/// Issues grant `id` of mint A allowing calls to `programs`, funds its grant
-/// vault with [`FUNDS`] and creates its empty token account of mint B.
-fn call_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>) -> CallGrant {
+/// Issues grant `id` of mint A allowing calls to `programs` and creates the
+/// empty token account of mint B of its grant vault, without funding it.
+fn unfunded_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>) -> CallGrant {
     let owner = &holder.fixture.owner;
     let address = holder.fixture.address;
     let grantee = funded_keypair(svm);
     let params = call_params(svm, holder, &grantee.pubkey(), programs);
     let grant = issue_grant(svm, owner, &address, id, params);
-    let fund = fund_grant_ix(
-        &owner.pubkey(),
-        &owner.pubkey(),
-        &address,
-        id,
-        &holder.pool.mint_a,
-        FUNDS,
-    );
-    send(svm, &[fund], owner, &[]).expect("fund_grant failed");
     let grant_vault = grant_vault_pda(&address, id);
     let grant_vault_b = create_ata(svm, owner, &holder.pool.mint_b, &grant_vault);
     CallGrant {
@@ -135,6 +126,29 @@ fn call_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>
         grant_vault_a: get_associated_token_address(&grant_vault, &holder.pool.mint_a),
         grant_vault_b,
     }
+}
+
+/// Builds a `fund_grant` of `amount` of mint A for `grant`, signed and paid
+/// by the owner device.
+fn fund_ix(holder: &Holder, grant: &CallGrant, amount: u64) -> Instruction {
+    let owner = holder.fixture.owner.pubkey();
+    fund_grant_ix(
+        &owner,
+        &owner,
+        &holder.fixture.address,
+        grant.id,
+        &holder.pool.mint_a,
+        amount,
+    )
+}
+
+/// Issues grant `id` of mint A allowing calls to `programs`, funds its grant
+/// vault with [`FUNDS`] and creates its empty token account of mint B.
+fn call_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>) -> CallGrant {
+    let grant = unfunded_grant(svm, holder, id, programs);
+    let fund = fund_ix(holder, &grant, FUNDS);
+    send(svm, &[fund], &holder.fixture.owner, &[]).expect("fund_grant failed");
+    grant
 }
 
 /// Creates a holder and its grant 0 of mint A allowing calls to `programs`.
@@ -221,20 +235,25 @@ fn funds_grant_vault_from_vault() {
 fn funds_grant_vault_again() {
     let mut svm = setup_with_test_dex();
     let (holder, grant) = caller(&mut svm, vec![TEST_DEX_ID]);
-    let owner = &holder.fixture.owner;
-    let ix = fund_grant_ix(
-        &owner.pubkey(),
-        &owner.pubkey(),
-        &holder.fixture.address,
-        grant.id,
-        &holder.pool.mint_a,
-        FUNDS,
-    );
 
-    send_as_device(&mut svm, &holder, ix).expect("fund_grant failed");
+    send_as_device(&mut svm, &holder, fund_ix(&holder, &grant, FUNDS)).expect("fund_grant failed");
 
     assert_eq!(token_balance(&svm, &grant.grant_vault_a), 2 * FUNDS);
     assert_eq!(token_balance(&svm, &holder.vault_a), DEPOSIT - 2 * FUNDS);
+}
+
+#[test]
+fn rejects_funding_transfer_grant() {
+    let mut svm = setup_with_test_dex();
+    let holder = holder(&mut svm);
+    let grant = unfunded_grant(&mut svm, &holder, 0, vec![]);
+
+    assert_custody_error(
+        send_as_device(&mut svm, &holder, fund_ix(&holder, &grant, FUNDS)),
+        CustodyError::NotCallGrant,
+    );
+    assert_eq!(token_balance(&svm, &holder.vault_a), DEPOSIT);
+    assert!(svm.get_account(&grant.grant_vault_a).is_none());
 }
 
 #[test]
@@ -417,13 +436,15 @@ fn rejects_program_not_in_list() {
 #[test]
 fn transfer_grant_cannot_call() {
     let mut svm = setup_with_test_dex();
-    let (holder, grant) = caller(&mut svm, vec![]);
+    let holder = holder(&mut svm);
+    let grant = unfunded_grant(&mut svm, &holder, 0, vec![]);
 
     assert_custody_error(
         swap(&mut svm, &holder, &grant, PER_CALL_CAP),
         CustodyError::ProgramNotAllowed,
     );
-    assert_unchanged(&svm, &holder, &grant, CAP);
+    assert_eq!(token_balance(&svm, &holder.vault_a), DEPOSIT);
+    assert_eq!(remaining(&svm, &grant.grant), CAP);
 }
 
 #[test]

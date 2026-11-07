@@ -6,19 +6,22 @@
 
 use account_custody::{
     accounts, instruction, CustodyError, IssueGrantParams, ACCOUNT_SEED, GRANT_SEED,
-    ID as PROGRAM_ID, VAULT_SEED,
+    GRANT_VAULT_SEED, ID as PROGRAM_ID, VAULT_SEED,
 };
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
     prelude::Pubkey,
     solana_program::{
-        instruction::{error::InstructionError, Instruction},
+        instruction::{error::InstructionError, AccountMeta, Instruction},
         program_pack::Pack,
     },
     system_program, AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas,
 };
-use anchor_spl::token_2022::{
-    spl_token_2022::instruction as token_2022_instruction, ID as TOKEN_2022_PROGRAM_ID,
+use anchor_spl::{
+    associated_token::{get_associated_token_address, ID as ASSOCIATED_TOKEN_PROGRAM_ID},
+    token_2022::{
+        spl_token_2022::instruction as token_2022_instruction, ID as TOKEN_2022_PROGRAM_ID,
+    },
 };
 use litesvm::{types::TransactionResult, LiteSVM};
 use litesvm_token::{
@@ -35,7 +38,7 @@ use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
-use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED};
+use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED, POSITION_SEED};
 
 /// Lamports given to every funded test keypair.
 pub const FUNDED_LAMPORTS: u64 = 10_000_000_000;
@@ -96,6 +99,15 @@ pub fn grant_pda(account: &Pubkey, id: u64) -> (Pubkey, u8) {
         &[GRANT_SEED, account.as_ref(), &id.to_le_bytes()],
         &PROGRAM_ID,
     )
+}
+
+/// Derives the grant vault PDA of grant `id` of `account`.
+pub fn grant_vault_pda(account: &Pubkey, id: u64) -> Pubkey {
+    Pubkey::find_program_address(
+        &[GRANT_VAULT_SEED, account.as_ref(), &id.to_le_bytes()],
+        &PROGRAM_ID,
+    )
+    .0
 }
 
 /// Builds an instruction of the program from its accounts and arguments.
@@ -315,6 +327,121 @@ pub fn spend_token_ix(
             token_program: TOKEN_PROGRAM_ID,
         },
         instruction::SpendToken { amount },
+    )
+}
+
+/// Appends `accounts` to `ix` as remaining accounts, with `signer` no
+/// longer marked as a transaction signer.
+fn forward(mut ix: Instruction, accounts: Vec<AccountMeta>, signer: &Pubkey) -> Instruction {
+    ix.accounts
+        .extend(accounts.into_iter().map(|meta| AccountMeta {
+            is_signer: meta.is_signer && meta.pubkey != *signer,
+            ..meta
+        }));
+    ix
+}
+
+/// Builds a `call_with_grant` instruction under grant `id` of `account`,
+/// signed by `grantee`, that makes the grant vault sign `inner`.
+pub fn call_with_grant_ix(
+    grantee: &Pubkey,
+    account: &Pubkey,
+    id: u64,
+    inner: Instruction,
+) -> Instruction {
+    let grant_vault = grant_vault_pda(account, id);
+    let ix = program_ix(
+        accounts::CallWithGrant {
+            grantee: *grantee,
+            account: *account,
+            grant: grant_pda(account, id).0,
+            grant_vault,
+            target_program: inner.program_id,
+        },
+        instruction::CallWithGrant { data: inner.data },
+    );
+    forward(ix, inner.accounts, &grant_vault)
+}
+
+/// Builds a `device_call` instruction signed by `device` that makes the
+/// grant vault of grant `id` of `account` sign `inner`.
+pub fn device_call_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    id: u64,
+    inner: Instruction,
+) -> Instruction {
+    let grant_vault = grant_vault_pda(account, id);
+    let ix = program_ix(
+        accounts::DeviceCall {
+            device: *device,
+            account: *account,
+            grant_vault,
+            target_program: inner.program_id,
+        },
+        instruction::DeviceCall {
+            grant_id: id,
+            data: inner.data,
+        },
+    );
+    forward(ix, inner.accounts, &grant_vault)
+}
+
+/// Builds a `fund_grant` instruction of `amount` tokens of `mint` for grant
+/// `id` of `account`, signed by `device` and paid by `payer`.
+pub fn fund_grant_ix(
+    device: &Pubkey,
+    payer: &Pubkey,
+    account: &Pubkey,
+    id: u64,
+    mint: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    let vault = vault_pda(account).0;
+    let grant_vault = grant_vault_pda(account, id);
+    program_ix(
+        accounts::FundGrant {
+            device: *device,
+            payer: *payer,
+            account: *account,
+            vault,
+            grant: grant_pda(account, id).0,
+            grant_vault,
+            mint: *mint,
+            source: get_associated_token_address(&vault, mint),
+            destination: get_associated_token_address(&grant_vault, mint),
+            token_program: TOKEN_PROGRAM_ID,
+            associated_token_program: ASSOCIATED_TOKEN_PROGRAM_ID,
+            system_program: system_program::ID,
+        },
+        instruction::FundGrant { amount },
+    )
+}
+
+/// Builds a `sweep_grant_vault` instruction signed by `device` that empties
+/// `source`, a token account of `mint` of the grant vault of grant `id`,
+/// into the vault's associated token account.
+pub fn sweep_grant_vault_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    id: u64,
+    mint: &Pubkey,
+    source: &Pubkey,
+) -> Instruction {
+    let vault = vault_pda(account).0;
+    program_ix(
+        accounts::SweepGrantVault {
+            device: *device,
+            account: *account,
+            vault,
+            grant_vault: grant_vault_pda(account, id),
+            mint: *mint,
+            source: *source,
+            destination: get_associated_token_address(&vault, mint),
+            token_program: TOKEN_PROGRAM_ID,
+            system_program: system_program::ID,
+        },
+        instruction::SweepGrantVault { grant_id: id },
     )
 }
 
@@ -547,6 +674,63 @@ pub fn swap_ix(
             token_program: TOKEN_PROGRAM_ID,
         },
         test_dex::instruction::Swap { amount_in, min_out },
+    )
+}
+
+/// Derives the test exchange position PDA of `owner` for `mint`.
+pub fn position_pda(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[POSITION_SEED, owner.as_ref(), mint.as_ref()],
+        &TEST_DEX_ID,
+    )
+    .0
+}
+
+/// Builds a test exchange `deposit` of `amount` of mint A from `source`
+/// into the position of `owner`, paid by `payer`.
+pub fn deposit_ix(
+    pool: &Pool,
+    owner: &Pubkey,
+    payer: &Pubkey,
+    source: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    dex_ix(
+        test_dex::accounts::Deposit {
+            owner: *owner,
+            payer: *payer,
+            pool: pool_pda(),
+            position: position_pda(owner, &pool.mint_a),
+            mint: pool.mint_a,
+            source: *source,
+            pool_token: pool.pool_a,
+            token_program: TOKEN_PROGRAM_ID,
+            system_program: system_program::ID,
+        },
+        test_dex::instruction::Deposit { amount },
+    )
+}
+
+/// Builds a test exchange `withdraw` of `amount` of mint A from `position`
+/// to `destination`, signed by `owner`.
+pub fn withdraw_ix(
+    pool: &Pool,
+    owner: &Pubkey,
+    position: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    dex_ix(
+        test_dex::accounts::Withdraw {
+            owner: *owner,
+            pool: pool_pda(),
+            position: *position,
+            mint: pool.mint_a,
+            pool_token: pool.pool_a,
+            destination: *destination,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        test_dex::instruction::Withdraw { amount },
     )
 }
 

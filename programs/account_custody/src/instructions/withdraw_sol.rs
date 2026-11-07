@@ -6,7 +6,7 @@ use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::CustodyAccount,
-    vault::transfer_sol_from_vault,
+    vault::{transfer_sol, vault_seeds},
 };
 
 /// Accounts of the `withdraw_sol` instruction.
@@ -37,10 +37,11 @@ pub struct WithdrawSol<'info> {
 
 /// Transfers `amount` lamports from the vault to the destination.
 pub fn handle_withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
-    transfer_sol_from_vault(
-        &ctx.accounts.account,
+    let account_key = ctx.accounts.account.key();
+    transfer_sol(
         &ctx.accounts.vault,
         &ctx.accounts.destination,
+        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
         amount,
     )
 }

@@ -48,7 +48,8 @@ pub fn is_distinct(keys: &[Pubkey]) -> bool {
     (1..keys.len()).all(|index| !keys[index..].contains(&keys[index - 1]))
 }
 
-/// Permission for one grantee key to move one asset out of an account vault.
+/// Permission for one grantee key to move one asset out of an account vault,
+/// or, for a call grant, out of the grant's own grant vault through calls.
 #[account]
 #[derive(InitSpace)]
 pub struct Grant {
@@ -71,7 +72,9 @@ pub struct Grant {
     /// Allowed recipients. Empty allows any recipient.
     #[max_len(MAX_RECIPIENTS)]
     pub recipients: Vec<Pubkey>,
-    /// Programs the grantee may call with the vault as signer. Empty allows no calls.
+    /// Programs the grantee may call with the grant vault as signer. A non
+    /// empty list makes a call grant, which cannot transfer. Empty makes a
+    /// transfer grant, which cannot call.
     #[max_len(MAX_PROGRAMS)]
     pub programs: Vec<Pubkey>,
     /// Bump of the grant PDA.
@@ -79,6 +82,17 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Checks that the grant is live under `account` and not expired at unix
+    /// timestamp `now`.
+    pub fn check_live(&self, account: &CustodyAccount, now: i64) -> Result<()> {
+        require!(
+            self.generation == account.generation,
+            CustodyError::GrantDead
+        );
+        require!(now <= self.expires_at, CustodyError::GrantExpired);
+        Ok(())
+    }
+
     /// Lowers the remaining cap by `amount` sent to `recipient` at unix
     /// timestamp `now`.
     ///
@@ -91,11 +105,7 @@ impl Grant {
         amount: u64,
         recipient: &Pubkey,
     ) -> Result<()> {
-        require!(
-            self.generation == account.generation,
-            CustodyError::GrantDead
-        );
-        require!(now <= self.expires_at, CustodyError::GrantExpired);
+        self.check_live(account, now)?;
         require!(amount > 0, CustodyError::ZeroAmount);
         require!(
             amount <= self.per_call_cap,

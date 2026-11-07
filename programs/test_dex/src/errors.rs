@@ -11,4 +11,7 @@ pub enum DexError {
     /// An arithmetic operation overflowed.
     #[msg("Arithmetic overflow")]
     Overflow,
+    /// The withdrawal exceeds the position.
+    #[msg("Position is too small")]
+    PositionTooSmall,
 }

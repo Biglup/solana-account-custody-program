@@ -1,7 +1,8 @@
 //! Tests for the test exchange called directly by a plain keypair user.
 //!
-//! They show that the honest swap trades at the fixed rate and that each
-//! hostile instruction really does what it claims when the user signs.
+//! They show that the honest swap trades at the fixed rate, that deposits
+//! and withdrawals move tokens through a position, and that each hostile
+//! instruction really does what it claims when the user signs.
 
 #![allow(clippy::result_large_err)]
 
@@ -14,7 +15,7 @@ use litesvm::LiteSVM;
 use litesvm_token::{get_spl_account, spl_token::state::Account as TokenAccount};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
-use test_dex::{DexError, ID as TEST_DEX_ID, OVERCHARGE, RATE};
+use test_dex::{DexError, Position, ID as TEST_DEX_ID, OVERCHARGE, RATE};
 
 /// Tokens of mint A, and of mint B, given to the user.
 const USER_TOKENS: u64 = 1_000_000;
@@ -118,6 +119,62 @@ fn swap_rejects_output_below_minimum() {
         DexError::SlippageExceeded,
     );
     assert_eq!(token_balance(&svm, &trader.user_a), USER_TOKENS);
+}
+
+/// Deposits [`AMOUNT`] of mint A from the user into its position and
+/// returns the position.
+fn deposit(svm: &mut LiteSVM, trader: &Trader) -> Pubkey {
+    let ix = deposit_ix(
+        &trader.pool,
+        &trader.user.pubkey(),
+        &trader.payer.pubkey(),
+        &trader.user_a,
+        AMOUNT,
+    );
+    send(svm, &[ix], &trader.payer, &[&trader.user]).expect("deposit failed");
+    position_pda(&trader.user.pubkey(), &trader.pool.mint_a)
+}
+
+#[test]
+fn deposit_and_withdraw_move_tokens_through_position() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let position = deposit(&mut svm, &trader);
+    assert_eq!(fetch::<Position>(&svm, &position).amount, AMOUNT);
+    assert_eq!(token_balance(&svm, &trader.pool.pool_a), AMOUNT);
+    let ix = withdraw_ix(
+        &trader.pool,
+        &trader.user.pubkey(),
+        &position,
+        &trader.user_a,
+        AMOUNT,
+    );
+
+    send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("withdraw failed");
+
+    assert_eq!(fetch::<Position>(&svm, &position).amount, 0);
+    assert_eq!(token_balance(&svm, &trader.user_a), USER_TOKENS);
+    assert_eq!(token_balance(&svm, &trader.pool.pool_a), 0);
+}
+
+#[test]
+fn withdraw_rejects_more_than_position() {
+    let mut svm = setup_with_test_dex();
+    let trader = create_trader(&mut svm);
+    let position = deposit(&mut svm, &trader);
+    let ix = withdraw_ix(
+        &trader.pool,
+        &trader.user.pubkey(),
+        &position,
+        &trader.user_a,
+        AMOUNT + 1,
+    );
+
+    assert_dex_error(
+        send(&mut svm, &[ix], &trader.payer, &[&trader.user]),
+        DexError::PositionTooSmall,
+    );
+    assert_eq!(fetch::<Position>(&svm, &position).amount, AMOUNT);
 }
 
 #[test]

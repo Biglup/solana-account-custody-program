@@ -23,7 +23,8 @@ pub struct IssueGrantParams {
     pub expires_at: i64,
     /// Allowed recipients. Empty allows any recipient.
     pub recipients: Vec<Pubkey>,
-    /// Programs the grantee may call with the vault as signer. Empty allows no calls.
+    /// Programs the grantee may call with the grant vault as signer. Empty
+    /// makes a transfer grant, which allows no calls.
     pub programs: Vec<Pubkey>,
 }
 

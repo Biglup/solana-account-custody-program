@@ -13,6 +13,7 @@ dependencies = [
  "proptest",
  "solana-clock 3.2.1",
  "solana-keypair",
+ "solana-sdk-ids",
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",

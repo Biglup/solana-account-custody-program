@@ -4,8 +4,12 @@
 //! deposit SOL or SPL tokens to, controlled by up to [`MAX_DEVICES`] device
 //! keys with full authority. Devices issue grants that let agent keys move
 //! one asset out of the vault within a per call cap, a remaining cap, an
-//! expiry and an optional recipient list.
+//! expiry and an optional recipient list. A token grant that lists programs
+//! is a call grant instead: its agent key calls those programs with the
+//! grant's own grant vault as signer, bounded by the same caps, and devices
+//! fund and sweep that grant vault.
 
+pub mod call;
 pub mod constants;
 pub mod errors;
 pub mod instructions;
@@ -75,5 +79,41 @@ pub mod account_custody {
     /// account of the same mint under a token grant. Only the grantee may sign.
     pub fn spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
         instructions::spend_token::handle_spend_token(ctx, amount)
+    }
+
+    /// Calls a program in the grant program list with `data` and the
+    /// remaining accounts, with the grant vault as signer, and lowers the
+    /// grant remaining cap by the net outflow of the grant's mint. Only the
+    /// grantee may sign.
+    pub fn call_with_grant<'info>(
+        ctx: Context<'info, CallWithGrant<'info>>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        instructions::call_with_grant::handle_call_with_grant(ctx, data)
+    }
+
+    /// Transfers `amount` tokens of the grant's mint from the vault token
+    /// account to the grant vault token account, creating it if missing.
+    /// Any device may sign.
+    pub fn fund_grant(ctx: Context<FundGrant>, amount: u64) -> Result<()> {
+        instructions::fund_grant::handle_fund_grant(ctx, amount)
+    }
+
+    /// Moves every token of one mint and every lamport of the grant vault of
+    /// grant `grant_id` to the vault, and closes the grant vault token
+    /// account. Any device may sign.
+    pub fn sweep_grant_vault(ctx: Context<SweepGrantVault>, grant_id: u64) -> Result<()> {
+        instructions::sweep_grant_vault::handle_sweep_grant_vault(ctx, grant_id)
+    }
+
+    /// Calls any program with `data` and the remaining accounts, with the
+    /// grant vault of grant `grant_id` as signer and no cap. Any device may
+    /// sign.
+    pub fn device_call<'info>(
+        ctx: Context<'info, DeviceCall<'info>>,
+        grant_id: u64,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        instructions::device_call::handle_device_call(ctx, grant_id, data)
     }
 }

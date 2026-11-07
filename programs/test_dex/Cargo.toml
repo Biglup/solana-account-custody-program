@@ -1,0 +1,29 @@
+[package]
+name = "test_dex"
+version = "0.1.0"
+description = "Test only exchange with honest and hostile instructions, never to be deployed"
+license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "test_dex"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+anchor-lang = { version = "1.2.2", default-features = false, features = ["solana-v4"] }
+anchor-spl = { version = "1.2.2", default-features = false, features = ["token", "token_2022", "solana-v4"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

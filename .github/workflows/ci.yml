@@ -48,3 +48,19 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/ts/.nvmrc
+          cache: npm
+          cache-dependency-path: clients/ts/package-lock.json
+
+      - name: TypeScript client
+        working-directory: clients/ts
+        run: |
+          npm ci
+          npm run generate
+          test -z "$(git status --porcelain src/generated)"
+          npm run lint
+          npm run typecheck
+          npm test

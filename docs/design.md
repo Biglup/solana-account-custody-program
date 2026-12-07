@@ -353,6 +353,12 @@ account are approved at consecutive nonces: the first at the account's
 nonce `n` and the second at `n + 1`, since the first raises it. Each has
 its own secp256r1 instruction.
 
+The TypeScript client in [clients/ts](../clients/ts) implements these
+steps with `getPasskeyChallenge`, `getPasskeyApproval` and
+`withPasskeyApprovals`. Its tests reproduce the test vector above and the
+client vector below byte for byte, in
+[vector.test.ts](../clients/ts/test/vector.test.ts).
+
 ### Client vector
 
 `withdraw_sol_approval_matches_client_vector` in

@@ -159,6 +159,24 @@ describe("challenge", () => {
     );
   });
 
+  it("keeps an invoked program writable when the upgradeable loader is among the keys", () => {
+    const payer = filledAddress(5);
+    const program = filledAddress(7);
+    const loader = "BPFLoaderUpgradeab1e11111111111111111111111" as Address;
+    const instructions = [
+      { programAddress: program, accounts: [] },
+      {
+        programAddress: filledAddress(8),
+        accounts: [
+          { address: program, role: AccountRole.WRITABLE },
+          { address: loader, role: AccountRole.READONLY },
+        ],
+      },
+    ];
+
+    expect(getAccountFlags(program, { feePayer: payer, instructions })).toBe(WRITABLE_FLAG);
+  });
+
   it("refuses instruction data without an empty passkeys argument", () => {
     const programAddress = filledAddress(9);
 
@@ -187,6 +205,10 @@ describe("signature", () => {
       "3006020100020102",
       "3106020101020102",
       "3006020101030102",
+      "300702020001020102",
+      "3006020181020102",
+      "30070201010202007f",
+      "3006020101020180",
     ]) {
       expect(() => getRawSignature(bytes(der)), der).toThrow();
     }

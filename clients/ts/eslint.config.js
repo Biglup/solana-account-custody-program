@@ -16,6 +16,8 @@
 /**
  * Lint rules of the client: the recommended JavaScript and type aware
  * TypeScript rules. Generated sources are left to their generator.
+ *
+ * @module
  */
 
 import js from "@eslint/js";

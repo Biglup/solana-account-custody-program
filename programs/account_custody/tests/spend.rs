@@ -10,6 +10,7 @@ use common::*;
 use litesvm::{types::TransactionResult, LiteSVM};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
+use solana_transaction_error::TransactionError;
 
 /// Lamports or tokens deposited to the vault before each spend.
 const DEPOSIT: u64 = 1_000_000_000;
@@ -612,4 +613,98 @@ fn rejects_token_recipient_not_listed() {
         CustodyError::RecipientNotAllowed,
     );
     assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+}
+
+#[test]
+fn rejects_sol_destination_owned_by_another_program() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let destination = granted.fixture.address;
+    let destination_before = balance(&svm, &destination);
+
+    assert_anchor_error(
+        spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP),
+        ErrorCode::AccountNotSystemOwned,
+    );
+    assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+    assert_eq!(balance(&svm, &destination), destination_before);
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn rejects_token_2022_mint() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) = deposit_token_2022(&mut svm, &fixture.vault, DEPOSIT);
+    let granted = issue_to_grantee(&mut svm, fixture, Some(mint), vec![]);
+    let destination = create_ata_2022(&mut svm, &granted.grantee, &mint, &granted.grantee.pubkey());
+    let token = TokenGranted {
+        granted,
+        mint,
+        vault_ata,
+    };
+
+    assert_anchor_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        ErrorCode::AccountOwnedByWrongProgram,
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP);
+}
+
+#[test]
+fn rejects_sol_spend_leaving_vault_below_rent_exemption() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, PER_CALL_CAP + 1);
+    let granted = issue_to_grantee(&mut svm, fixture, None, vec![]);
+    let ix = spend_sol_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &granted.grantee.pubkey(),
+        PER_CALL_CAP,
+    );
+    let account_index = account_index(
+        std::slice::from_ref(&ix),
+        &granted.grantee.pubkey(),
+        &granted.fixture.vault,
+    );
+
+    assert_transaction_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        TransactionError::InsufficientFundsForRent { account_index },
+    );
+    assert_eq!(balance(&svm, &granted.fixture.vault), PER_CALL_CAP + 1);
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn rejects_sol_spend_below_rent_exemption_to_new_address() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let destination = Pubkey::new_unique();
+    let amount = svm.minimum_balance_for_rent_exemption(0) - 1;
+    let ix = spend_sol_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &destination,
+        amount,
+    );
+    let account_index = account_index(
+        std::slice::from_ref(&ix),
+        &granted.grantee.pubkey(),
+        &destination,
+    );
+
+    assert_transaction_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        TransactionError::InsufficientFundsForRent { account_index },
+    );
+    assert_eq!(balance(&svm, &destination), 0);
+    assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+    assert_eq!(remaining(&svm, &granted.grant), CAP);
 }

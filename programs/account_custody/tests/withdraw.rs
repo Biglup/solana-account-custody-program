@@ -6,6 +6,7 @@ use account_custody::CustodyError;
 use anchor_lang::{error::ErrorCode, prelude::Pubkey};
 use common::*;
 use solana_signer::Signer;
+use solana_transaction_error::TransactionError;
 
 /// Lamports deposited to the vault before each SOL withdrawal.
 const DEPOSIT_LAMPORTS: u64 = 1_000_000_000;
@@ -188,4 +189,100 @@ fn rejects_another_accounts_vault_token_account() {
         ErrorCode::ConstraintTokenOwner,
     );
     assert_eq!(token_balance(&svm, &other_vault_ata), DEPOSIT_TOKENS);
+}
+
+#[test]
+fn rejects_token_2022_mint() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) = deposit_token_2022(&mut svm, &fixture.vault, DEPOSIT_TOKENS);
+    let destination = create_ata_2022(&mut svm, &fixture.owner, &mint, &fixture.owner.pubkey());
+    let ix = withdraw_token_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &mint,
+        &vault_ata,
+        &destination,
+        DEPOSIT_TOKENS,
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        ErrorCode::AccountOwnedByWrongProgram,
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT_TOKENS);
+    assert_eq!(token_balance(&svm, &destination), 0);
+}
+
+#[test]
+fn withdraws_whole_vault_balance() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, DEPOSIT_LAMPORTS);
+    let destination = Pubkey::new_unique();
+    let ix = withdraw_sol_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &destination,
+        DEPOSIT_LAMPORTS,
+    );
+
+    send(&mut svm, &[ix], &fixture.owner, &[]).expect("withdraw_sol failed");
+
+    assert_eq!(balance(&svm, &fixture.vault), 0);
+    assert_eq!(balance(&svm, &destination), DEPOSIT_LAMPORTS);
+}
+
+#[test]
+fn rejects_withdrawal_leaving_vault_below_rent_exemption() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, DEPOSIT_LAMPORTS);
+    let ix = withdraw_sol_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &fixture.owner.pubkey(),
+        DEPOSIT_LAMPORTS - 1,
+    );
+    let account_index = account_index(
+        std::slice::from_ref(&ix),
+        &fixture.owner.pubkey(),
+        &fixture.vault,
+    );
+
+    assert_transaction_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        TransactionError::InsufficientFundsForRent { account_index },
+    );
+    assert_eq!(balance(&svm, &fixture.vault), DEPOSIT_LAMPORTS);
+}
+
+#[test]
+fn rejects_withdrawal_below_rent_exemption_to_new_address() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, DEPOSIT_LAMPORTS);
+    let destination = Pubkey::new_unique();
+    let amount = svm.minimum_balance_for_rent_exemption(0) - 1;
+    let ix = withdraw_sol_ix(
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        &destination,
+        amount,
+    );
+    let account_index = account_index(
+        std::slice::from_ref(&ix),
+        &fixture.owner.pubkey(),
+        &destination,
+    );
+
+    assert_transaction_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        TransactionError::InsufficientFundsForRent { account_index },
+    );
+    assert_eq!(balance(&svm, &destination), 0);
+    assert_eq!(balance(&svm, &fixture.vault), DEPOSIT_LAMPORTS);
 }

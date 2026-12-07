@@ -11,6 +11,7 @@ use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX
 use anchor_lang::{error::ErrorCode, prelude::Pubkey, solana_program::instruction::Instruction};
 use common::*;
 use litesvm::LiteSVM;
+use litesvm_token::spl_token::error::TokenError;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
@@ -226,6 +227,48 @@ fn attack_account_substitution_fake_account_owned_by_another_program() {
         ErrorCode::AccountOwnedByWrongProgram,
     );
     assert_eq!(balance(&svm, &victim.vault), DEPOSIT);
+}
+
+/// A grant is never taken as a custody account, nor a custody account as a grant.
+#[test]
+fn attack_type_confusion_grant_as_account_and_account_as_grant() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm);
+    let owner = &granted.fixture.owner;
+    let account_before = svm
+        .get_account(&granted.fixture.address)
+        .expect("account not found");
+    let grant_before = svm.get_account(&granted.grant).expect("grant not found");
+    let grant_as_account = substitute(
+        withdraw_sol_ix(
+            &owner.pubkey(),
+            &granted.fixture.address,
+            &owner.pubkey(),
+            DEPOSIT,
+        ),
+        &granted.fixture.address,
+        &granted.grant,
+    );
+    let account_as_grant = close_grant_ix(
+        &owner.pubkey(),
+        &granted.fixture.address,
+        &granted.fixture.address,
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[grant_as_account], owner, &[]),
+        ErrorCode::AccountDiscriminatorMismatch,
+    );
+    assert_anchor_error(
+        send(&mut svm, &[account_as_grant], owner, &[]),
+        ErrorCode::AccountDiscriminatorMismatch,
+    );
+    assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+    assert_eq!(
+        svm.get_account(&granted.fixture.address),
+        Some(account_before)
+    );
+    assert_eq!(svm.get_account(&granted.grant), Some(grant_before));
 }
 
 /// A token grant of one account cannot spend from another account's vault.
@@ -833,6 +876,33 @@ fn attack_arithmetic_max_caps_cannot_overdraw_vault() {
     );
     assert_eq!(remaining(&svm, &granted.grant), u64::MAX);
     assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
+}
+
+/// Caps at `u64::MAX` never let a token spend move more than the vault token account holds.
+#[test]
+fn attack_arithmetic_max_caps_cannot_overdraw_token_vault() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let (mint, vault_ata) = deposit_tokens(&mut svm, &fixture.vault, DEPOSIT);
+    let granted = grant_with_caps(&mut svm, fixture, Some(mint), u64::MAX, u64::MAX);
+    let destination = create_ata(&mut svm, &granted.grantee, &mint, &granted.grantee.pubkey());
+    let ix = spend_token_ix(
+        &granted.grantee.pubkey(),
+        &granted.fixture.address,
+        &granted.grant,
+        &mint,
+        &vault_ata,
+        &destination,
+        u64::MAX,
+    );
+
+    assert_token_error(
+        send(&mut svm, &[ix], &granted.grantee, &[]),
+        TokenError::InsufficientFunds,
+    );
+    assert_eq!(remaining(&svm, &granted.grant), u64::MAX);
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
 }
 
 /// The remaining cap never wraps below zero, even from `u64::MAX`.

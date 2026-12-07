@@ -222,6 +222,40 @@ checked in, so a fresh checkout generates one that does not match.
 
 The program id is `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`.
 
+## TypeScript client
+
+[clients/ts](clients/ts) is a TypeScript client on
+[`@solana/kit`](https://github.com/anza-xyz/kit). Its instruction
+builders, account decoders, PDA helpers and error codes are generated
+from the program's IDL with [Codama](https://github.com/codama-idl/codama),
+the client generator the Anchor CLI integrates. The rest is written by
+hand:
+
+- `getPasskeyChallenge` computes the challenge exactly as the program
+  does, with the account flags of the transaction that carries the
+  instruction.
+- `getPasskeyApproval` turns a WebAuthn assertion into a passkey approval
+  and its secp256r1 instruction, converting the DER signature to a raw low
+  S signature, and `withPasskeyApprovals` puts the approval in the
+  instruction's `passkeys` argument.
+- `getLookupTableAddresses` lists the addresses an address lookup table
+  can hold for a version 0 transaction.
+- `getCallAccounts` and `withRemainingAccounts` add the accounts of a call
+  or a transfer hook.
+
+It needs Node.js 22.18 or later. The tests run the built programs in
+LiteSVM, so build first. `npm run generate` regenerates the client after
+the IDL changes.
+
+```sh
+anchor build --ignore-keys
+cd clients/ts
+npm ci
+npm run lint
+npm run typecheck
+npm test
+```
+
 ## Documentation
 
 - [Overview](docs/overview.md): the problem, actors and authority, the

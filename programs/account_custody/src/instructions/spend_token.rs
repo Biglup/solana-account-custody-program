@@ -7,7 +7,7 @@ use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::{CustodyAccount, Grant},
-    vault::transfer_tokens_from_vault,
+    vault::{transfer_tokens, vault_seeds},
 };
 
 /// Accounts of the `spend_token` instruction.
@@ -27,11 +27,12 @@ pub struct SpendToken<'info> {
         bump = account.vault_bump
     )]
     pub vault: SystemAccount<'info>,
-    /// The token grant spent from, for this mint.
+    /// The token transfer grant spent from, for this mint.
     #[account(
         mut,
         has_one = account,
         has_one = grantee @ CustodyError::NotGrantee,
+        constraint = grant.programs.is_empty() @ CustodyError::CallGrantCannotTransfer,
         constraint = grant.mint == Some(mint.key()) @ CustodyError::WrongAsset
     )]
     pub grant: Account<'info, Grant>,
@@ -64,12 +65,13 @@ pub fn handle_spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
         &ctx.accounts.destination.owner,
     )?;
 
-    transfer_tokens_from_vault(
-        &ctx.accounts.account,
-        &ctx.accounts.vault,
+    let account_key = ctx.accounts.account.key();
+    transfer_tokens(
         &ctx.accounts.mint,
         &ctx.accounts.source,
         &ctx.accounts.destination,
+        &ctx.accounts.vault,
+        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
         amount,
     )
 }

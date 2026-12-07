@@ -20,8 +20,14 @@ out of the vault. A grant is bounded by a per call cap, a remaining cap,
 an expiry and a recipient list. The program checks the grant on every
 spend. Any device can close one grant, or revoke every grant at once.
 
-An agent can only transfer funds to a recipient. It can never make the
-vault call another program.
+A grant is one of two kinds. A transfer grant lets the agent transfer
+funds from the vault to a recipient. A call grant is a token grant that
+lists up to 4 programs. It cannot transfer. Instead the agent calls one
+of the listed programs with the grant's own grant vault as signer, and
+each call is checked against the same caps. Devices fund a grant vault
+from the vault and sweep it back. An agent can never make the vault
+itself sign a call, so the most a call grant's agent can lose is what
+its grant vault holds.
 
 ## Who can do what
 
@@ -29,9 +35,11 @@ vault call another program.
   account address is derived from it. Afterwards it is one device like
   any other, and a device can remove it.
 - **Any device.** Withdraws SOL and tokens to any destination, replaces
-  the devices, issues and closes grants, and revokes every grant.
-- **Grantee.** Spends within its grant's bounds while the grant is live
-  and unexpired.
+  the devices, issues and closes grants, revokes every grant, funds and
+  sweeps grant vaults, and calls any program with a grant vault as
+  signer.
+- **Grantee.** Spends, or calls under a call grant, within its grant's
+  bounds while the grant is live and unexpired.
 - **Payer.** Pays the rent of a new account or grant. It may differ from
   the owner or the device, and gains no authority.
 - **Anyone.** Deposits SOL or SPL tokens to the vault and reads an
@@ -39,17 +47,21 @@ vault call another program.
 
 ## Accounts
 
-An account uses three kinds of program derived address. The `CustodyAccount`
+An account uses four kinds of program derived address. The `CustodyAccount`
 holds the state: the owner, the devices, the generation and the next
 grant id. The vault is a system account with no data. It holds the SOL
 and is the authority of the vault's associated token accounts. Each
-`Grant` holds the terms of one grant.
+`Grant` holds the terms of one grant. Each grant id also has a grant
+vault, a system account with no data that signs the calls of a call
+grant and owns what they hold. It is derived from the account and the
+grant id, so devices can still reach it after the grant is closed.
 
 | Address | Seeds |
 | --- | --- |
 | `CustodyAccount` | `"account"`, owner key |
 | Vault | `"vault"`, account key |
 | `Grant` | `"grant"`, account key, grant id as a little endian `u64` |
+| Grant vault | `"grant_vault"`, account key, grant id as a little endian `u64` |
 
 ```mermaid
 flowchart LR
@@ -59,14 +71,18 @@ flowchart LR
     account["CustodyAccount<br/>owner, devices, generation"]
     vault["Vault<br/>SOL, authority of token accounts"]
     ata["Vault token accounts<br/>one per SPL mint"]
-    grant["Grant<br/>grantee, asset, caps, expiry, recipients"]
+    grant["Grant<br/>grantee, asset, caps, expiry, recipients, programs"]
+    grantVault["Grant vault<br/>signer of calls, authority of its token accounts"]
     owner -- "seeds" --> account
     account -- "seeds" --> vault
     account -- "seeds, with the grant id" --> grant
+    account -- "seeds, with the grant id" --> grantVault
     vault -- "owns" --> ata
     device -- "withdraws, manages devices and grants" --> account
-    grantee -- "spends under" --> grant
-    grant -- "moves funds out of" --> vault
+    device -- "funds and sweeps" --> grantVault
+    grantee -- "spends or calls under" --> grant
+    grant -- "transfer grant: moves funds out of" --> vault
+    grant -- "call grant: calls with" --> grantVault
 ```
 
 A grant is live while its generation equals the account's generation.
@@ -86,8 +102,12 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 | `issue_grant` | Any device and payer | Creates a grant at the account's next grant id, under the current generation. |
 | `close_grant` | Any device | Closes a grant, live or dead, and moves its rent to the vault. |
 | `revoke_all_grants` | Any device | Raises the account's generation, which kills every grant issued before. |
-| `spend_sol` | Grantee | Transfers lamports from the vault to a system account under a SOL grant. |
-| `spend_token` | Grantee | Transfers tokens from the vault's associated token account to a token account of the grant's mint. |
+| `spend_sol` | Grantee | Transfers lamports from the vault to a system account under a SOL transfer grant. |
+| `spend_token` | Grantee | Transfers tokens from the vault's associated token account to a token account of the grant's mint under a token transfer grant. |
+| `call_with_grant` | Grantee | Calls a program in the call grant's program list with the grant vault as signer, and lowers the remaining cap by the net outflow of the grant's mint. |
+| `fund_grant` | Any device and payer | Transfers tokens of the grant's mint from the vault's associated token account to the grant vault's, which the payer creates if missing. |
+| `sweep_grant_vault` | Any device | Moves every token of one mint from a grant vault token account to the vault's associated token account, closes it, and moves the grant vault's lamports to the vault. |
+| `device_call` | Any device | Calls any program with a grant vault as signer and no cap, for example to unwind a position an agent opened. |
 
 Errors are listed in the `CustodyError` enum in
 [errors.rs](programs/account_custody/src/errors.rs).

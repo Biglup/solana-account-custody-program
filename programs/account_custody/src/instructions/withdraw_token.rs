@@ -7,7 +7,7 @@ use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::CustodyAccount,
-    vault::transfer_tokens_from_vault,
+    vault::{transfer_tokens, vault_seeds},
 };
 
 /// Accounts of the `withdraw_token` instruction.
@@ -49,12 +49,13 @@ pub struct WithdrawToken<'info> {
 
 /// Transfers `amount` tokens from the vault token account to the destination.
 pub fn handle_withdraw_token(ctx: Context<WithdrawToken>, amount: u64) -> Result<()> {
-    transfer_tokens_from_vault(
-        &ctx.accounts.account,
-        &ctx.accounts.vault,
+    let account_key = ctx.accounts.account.key();
+    transfer_tokens(
         &ctx.accounts.mint,
         &ctx.accounts.source,
         &ctx.accounts.destination,
+        &ctx.accounts.vault,
+        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
         amount,
     )
 }

@@ -28,6 +28,11 @@ The program solves both problems on chain:
   move one asset, bounded by caps, an expiry and a recipient list. The
   program checks it on every spend, and any device can revoke it in one
   transaction.
+- A **call grant** lets the agent call a few listed programs, such as
+  exchanges, instead of transferring. Each call grant has its own
+  **grant vault**, funded by devices, which signs the calls. The vault
+  itself never signs a call, so the agent can lose at most what its
+  grant vault holds, and the caps bound each call's net outflow.
 
 ## Actors and authority
 
@@ -38,7 +43,8 @@ The program solves both problems on chain:
 | Withdraw SOL or tokens to any destination | Any device |
 | Replace the device list | Any device |
 | Issue a grant, close a grant, revoke every grant | Any device |
-| Spend within a grant's bounds | The grantee of that grant |
+| Fund or sweep a grant vault, call any program with a grant vault as signer | Any device |
+| Spend under a transfer grant, or call under a call grant, within its bounds | The grantee of that grant |
 | Pay the rent of a new account or grant, or a transaction fee | Any payer, which gains no authority |
 | Read an account's state and grants | Anyone |
 
@@ -46,7 +52,13 @@ The **owner** is the key the account address is derived from. After
 creation it is one device like any other, and a device can remove it.
 
 A **grantee** is a key named in a grant. It holds no other authority. A
-device that is not the grantee cannot spend under the grant.
+device that is not the grantee cannot spend or call under the grant.
+
+A grant is a **transfer grant** when its program list is empty and a
+**call grant** otherwise. A transfer grant spends from the vault with
+`spend_sol` or `spend_token` and cannot call. A call grant is always a
+token grant. It calls with `call_with_grant` from its grant vault and
+cannot transfer.
 
 A **payer** signs only to pay. It may differ from the owner, the device
 or the grantee.
@@ -56,7 +68,7 @@ or the grantee.
 ```mermaid
 stateDiagram-v2
     [*] --> Spendable: issue_grant
-    Spendable --> Spendable: spend_sol or spend_token
+    Spendable --> Spendable: spend_sol, spend_token or call_with_grant
     Spendable --> Expired: clock passes expires_at
     Spendable --> Revoked: revoke_all_grants
     Expired --> Revoked: revoke_all_grants
@@ -70,13 +82,18 @@ stateDiagram-v2
   under the account's current generation, with its full cap remaining.
 - **Spend.** The grantee moves funds out of the vault. Each spend lowers
   the remaining cap by the amount. Nothing raises it.
+- **Call.** Under a call grant the grantee calls a listed program with
+  the grant vault as signer. Each call lowers the remaining cap by the
+  net outflow of the grant's mint from the grant vault.
 - **Live.** A grant is live while its generation equals the account's
   generation. Expiry is a separate rule: a live grant is spendable only
   at or before its `expires_at`.
 - **Revoke.** `revoke_all_grants` raises the account's generation. Every
   grant issued before it is dead at once, whatever its id.
 - **Close.** `close_grant` deletes one grant, live or not, and moves its
-  rent to the vault. The grant id is never issued again.
+  rent to the vault. The grant id is never issued again. Its grant vault
+  remains, and devices sweep it with `sweep_grant_vault` or unwind what
+  it holds with `device_call`.
 
 A grant cannot be changed after issue. To change its terms, a device
 closes it and issues a new one.
@@ -87,15 +104,16 @@ closes it and issues a new one.
 | --- | --- |
 | Devices per account | 1 to 8, no duplicates |
 | Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
-| Programs per grant | 0 to 4, no duplicates. An empty list allows no calls. Only a token grant may list programs |
+| Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
 | Per call cap and cap at issue | Greater than zero. The per call cap must not exceed the cap |
 | Expiry at issue | Later than the current unix timestamp |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |
 | Spend time | At or before the expiry |
-| Asset | `spend_sol` needs a SOL grant, `spend_token` a grant for the same mint |
+| Asset | `spend_sol` needs a SOL transfer grant, `spend_token` a transfer grant for the same mint |
+| Call outflow | The net outflow of the grant's mint from the grant vault, at most the per call cap and at most the remaining cap. No lamports and no other mint may leave the grant vault |
 | Recipient | For `spend_sol` the destination address, for `spend_token` the owner of the destination token account |
-| Token program | SPL Token only. `withdraw_token` and `spend_token` refuse Token-2022 mints and token accounts |
+| Token program | SPL Token only for `withdraw_token`, `spend_token`, `fund_grant` and `sweep_grant_vault`, which refuse Token-2022 mints and token accounts. A call checks grant vault token accounts of both SPL Token and Token-2022 |
 
 ## Further reading
 

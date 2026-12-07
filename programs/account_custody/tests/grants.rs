@@ -374,6 +374,7 @@ fn rejects_too_many_programs() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         CustodyError::TooManyPrograms,
     );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 
 #[test]
@@ -397,6 +398,7 @@ fn rejects_duplicate_programs() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         CustodyError::DuplicateProgram,
     );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 
 #[test]
@@ -419,6 +421,7 @@ fn rejects_programs_on_sol_grant() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         CustodyError::CallsNeedTokenGrant,
     );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 
 #[test]

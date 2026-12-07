@@ -74,4 +74,17 @@ pub enum CustodyError {
     /// The program list contains a program that a grant can never allow.
     #[msg("Program cannot be allowed by a grant")]
     ForbiddenProgram,
+    /// The called program is not in the grant program list.
+    #[msg("Program is not allowed by this grant")]
+    ProgramNotAllowed,
+    /// A call changed the grant vault or one of its token accounts beyond their balances.
+    #[msg("Call changed the grant vault or its token accounts")]
+    VaultChanged,
+    /// A call took lamports from the grant vault or its token accounts, or
+    /// tokens of a mint other than the grant's.
+    #[msg("Call moved funds the grant does not cover")]
+    UnexpectedOutflow,
+    /// A transfer was attempted under a call grant.
+    #[msg("A call grant cannot transfer funds")]
+    CallGrantCannotTransfer,
 }

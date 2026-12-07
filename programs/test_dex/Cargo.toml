@@ -22,7 +22,7 @@ custom-heap = []
 custom-panic = []
 
 [dependencies]
-anchor-lang = { version = "1.2.2", default-features = false, features = ["solana-v4"] }
+anchor-lang = { version = "1.2.2", default-features = false, features = ["init-if-needed", "solana-v4"] }
 anchor-spl = { version = "1.2.2", default-features = false, features = ["token", "token_2022", "solana-v4"] }
 
 [lints.rust]

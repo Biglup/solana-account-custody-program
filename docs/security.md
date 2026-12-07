@@ -15,7 +15,8 @@ nothing.
 ## Assets
 
 - **Funds.** The SOL in the vault and the tokens in the vault's
-  associated token accounts.
+  associated token accounts, and what each grant vault holds: its
+  lamports, its token accounts and positions it owns in other programs.
 - **Authority.** The `CustodyAccount`: the device list and the
   generation.
 - **Grants.** Each `Grant` and its remaining cap.
@@ -25,7 +26,9 @@ nothing.
 ## Attackers
 
 - **A grantee** trying to move more than its grant allows, another
-  asset, to another recipient, after expiry or after revocation.
+  asset, to another recipient, after expiry or after revocation, or,
+  under a call grant, to use a call to reach the vault or another
+  grant's grant vault.
 - **An outsider** with no key, or with a key of another account.
 - **A payer** acting in bad faith.
 
@@ -54,7 +57,11 @@ Tests: `attack_missing_signer_owner_on_create_account`,
 `rejects_stranger_issuing_grant`, `rejects_stranger_closing_grant`,
 `rejects_stranger_revoking_grants`, `rejects_stranger_spending_sol`,
 `rejects_stranger_spending_tokens`, `rejects_device_spending_under_grant`,
-`removed_device_loses_authority`, `removed_device_cannot_withdraw`.
+`removed_device_loses_authority`, `removed_device_cannot_withdraw`, and
+`rejects_stranger_calling`, `rejects_device_calling_under_grant`,
+`rejects_stranger_funding_grant`, `rejects_stranger_sweeping`,
+`rejects_stranger_device_call` in
+[calls.rs](../programs/account_custody/tests/calls.rs).
 
 ## Grant and account substitution
 
@@ -77,8 +84,9 @@ the account's `next_grant_id`. A spend writes only `remaining`.
 `close_grant` moves the rent out, assigns the account to the system
 program and shrinks its data to zero, so a closed grant is no longer a
 program owned `Grant`. Every program owned `Grant` therefore sits at its
-derived address, and its `account` field names the account it was
-issued under.
+derived address, its `account` field names the account it was issued
+under, and its `id` is the id in its address, which fixes its grant
+vault.
 
 Tests: `attack_account_substitution_other_users_account`,
 `attack_account_substitution_other_users_vault`,
@@ -136,15 +144,26 @@ Tests: `attack_token_substitution_source_not_vault_ata`,
 ## Program substitution
 
 Attack. Pass a program posing as the system program or the SPL Token
-program, so that it is invoked with the vault's signature.
+program, so that it is invoked with the vault's or a grant vault's
+signature. Call a program the grant does not list.
 
-Mitigation. Both are `Program<T>` accounts, and Anchor checks their ids.
-The vault signs only a system transfer or an SPL Token
-`transfer_checked`. No instruction lets a grantee or a device make the
-vault call another program.
+Mitigation. The system, SPL Token and associated token account programs
+are `Program<T>` accounts, and Anchor checks their ids. The vault signs
+only a system transfer or an SPL Token `transfer_checked`, and no
+instruction lets a grantee or a device make the vault call another
+program. Calls to other programs are signed only by a grant vault.
+`call_with_grant` calls only an executable program in the grant's
+`programs` (`ProgramNotAllowed`), and `issue_grant` refuses the programs
+in `FORBIDDEN_PROGRAMS`. `device_call` calls any program, at a device's
+request.
 
 Tests: `attack_program_substitution_fake_token_program`,
-`attack_program_substitution_fake_system_program`.
+`attack_program_substitution_fake_system_program`, and
+`rejects_program_not_in_list`, `transfer_grant_cannot_call`,
+`rejects_listed_target_that_is_not_executable` in
+[calls.rs](../programs/account_custody/tests/calls.rs) and
+`rejects_every_forbidden_program` in
+[grants.rs](../programs/account_custody/tests/grants.rs).
 
 ## Closed grant revival
 
@@ -198,6 +217,40 @@ random caps and sequences of amounts. `total_spent_never_exceeds_cap`,
 check `Grant::spend` directly. `spend_sol_sequence_follows_rules` sends
 real `spend_sol` transactions and checks that the vault and the
 remaining cap move by the accepted total.
+
+## Calls
+
+Attack. Under a call grant, call a listed program that takes more of the
+grant's mint than the caps allow, takes lamports or another mint, or
+changes a token account's owner, delegate or close authority. Make the
+vault sign a call. Reach another grant's grant vault, for example to
+withdraw a position another grant opened. Spend a call grant with
+`spend_sol` or `spend_token`. Call back into the program from the
+target.
+
+Mitigation. A call is signed only by the grant's own grant vault. The
+vault never signs a call, so its funds and token accounts are out of
+reach. A grant vault is derived from the account and the grant id, so
+each grant signs for its own grant vault only, and a position owned by
+one grant vault cannot be withdrawn under another grant. Around each
+call `call_with_grant` checks the grant vault and its token accounts
+among the forwarded accounts as listed in [Design](design.md#calls):
+the grant vault and its token accounts must lose no lamports, keep
+their owners and authorities, and lose no tokens other than a net
+outflow of the grant's mint within both caps. A call grant cannot
+transfer (`CallGrantCannotTransfer`). The runtime refuses reentry.
+
+The most a call grant's agent can lose is what its grant vault holds.
+Only tokens a device funds, or that calls bring in, are there.
+
+Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
+`swap_lowers_remaining_by_net_outflow`,
+`spends_whole_cap_over_several_swaps`, `allows_call_without_outflow`,
+`rejects_outflow_over_per_call_cap`, `rejects_outflow_over_remaining`,
+`rejects_revoked_grant`, `rejects_expired_grant`,
+`call_cannot_reach_account_vault`, `call_grant_cannot_spend_tokens`,
+`call_grant_cannot_spend_sol`, `rejects_reentry_from_called_program`,
+`attack_cross_grant_position_withdrawal`.
 
 ## Arithmetic
 
@@ -261,6 +314,10 @@ Tests: `creates_account_paid_by_separate_payer`,
   keys is the user's concern.
 - **Grantees.** A grantee is trusted up to its grant's bounds, and only
   while the grant is live and unexpired.
+- **Listed programs.** A device that lists a program in a call grant
+  trusts it with what the grant vault holds. The checks bound what a
+  call takes from the grant vault's token accounts, not what the
+  program does with a position the grant vault owns.
 - **The runtime.** The program relies on the Solana runtime for
   signatures, account ownership, the clock and the system and SPL Token
   programs.
@@ -280,10 +337,23 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **The owner key fixes the address.** It can create only one account,
   even after a device removes it. Other devices need the owner's public
   key to derive the account address.
-- **Stranded tokens.** The program moves tokens only from the vault's
-  associated token account of an SPL Token mint. Tokens sent to another
-  token account owned by the vault, or to a Token-2022 account, cannot
-  be moved by the program.
+- **Stranded tokens.** The program moves the vault's tokens only from
+  its associated token account of an SPL Token mint. Tokens sent to
+  another token account owned by the vault, or to a Token-2022 account,
+  cannot be moved by the program. A grant vault's other token accounts
+  and positions can be moved by a device with `device_call`.
+- **Positions are not checked.** A call checks only the grant vault and
+  its SPL Token and Token-2022 accounts among the forwarded accounts. A
+  position the grant vault owns in another program is not checked, so
+  the grantee can move what a position holds, which already counted
+  against the caps when it left the grant vault.
+- **Token-2022 extension state is not checked.** A call can change the
+  extension state of a grant vault's Token-2022 account, such as its
+  required memo or confidential transfer configuration. The checks do
+  not read it. It has no effect on the grant's cap.
+- **Native SOL token accounts.** A call that syncs a grant vault's
+  native SOL account turns lamports into tokens, which the checks count
+  as lamports leaving, so the call is refused.
 - **SOL spends go to system accounts.** `spend_sol` refuses a
   destination owned by another program. `withdraw_sol` accepts any
   address.

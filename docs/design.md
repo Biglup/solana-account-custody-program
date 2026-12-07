@@ -1,7 +1,8 @@
 # Design
 
-The program is one Anchor program with nine instructions. It stores two
-kinds of account and signs for a third. This document describes them,
+The program is one Anchor program with thirteen instructions. It stores
+two kinds of account and signs for two more, the vault and the grant
+vaults. This document describes them,
 the checks each instruction makes, and how the design maps to the
 Cardano contract. Terms are defined in the [overview](overview.md).
 Why a custom program rather than an existing one is recorded in
@@ -15,6 +16,8 @@ Why a custom program rather than an existing one is recorded in
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
 | `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | SPL Token associated token account | The tokens of one mint |
+| Grant vault | System account with no data, one per grant id | What a call grant can use. It signs the grant's calls and is the authority of its own token accounts |
+| Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices or received in calls |
 
 The structs are in [state.rs](../programs/account_custody/src/state.rs).
 A `mint` of `None` marks a SOL grant. The vault token accounts are not
@@ -22,7 +25,9 @@ created by the program. Anyone can create one with the associated token
 account program and deposit to it.
 
 The `CustodyAccount` is never closed. A `Grant` is closed by
-`close_grant`. The vault holds no data and is never closed.
+`close_grant`. The vault holds no data and is never closed. A grant
+vault holds no data and outlives its grant. `sweep_grant_vault` closes
+its token accounts one mint at a time.
 
 ## Seeds
 
@@ -35,6 +40,7 @@ Every program address is a PDA of the program. The seed prefixes are in
 | Vault | `"vault"`, `CustodyAccount` key |
 | `Grant` | `"grant"`, `CustodyAccount` key, grant id as a little endian `u64` |
 | Vault token account | Associated token account of the vault for the mint |
+| Grant vault | `"grant_vault"`, `CustodyAccount` key, grant id as a little endian `u64` |
 
 The owner key fixes the account address, so one key creates at most one
 account. The account address fixes the vault, so the vault never moves
@@ -43,6 +49,11 @@ while devices change. Both bumps are stored at creation and reused.
 `next_grant_id` starts at 0 and rises by one at every issue. A grant is
 created only at the address of the account's current `next_grant_id`,
 so ids are never reused, even after a grant is closed.
+
+A grant vault is derived from the account and the grant id, not from
+the grant's address, so a device can reach it after the grant is
+closed. Its bump is not stored. Each instruction that names it derives
+the canonical bump.
 
 ## Instructions
 
@@ -59,8 +70,12 @@ checks it against the account's vault seeds and stored vault bump.
 | `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation and raises `next_grant_id` |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
-| `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
-| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is for this mint; source is the vault's associated token account for the mint; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
+| `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
+| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; source is the vault's associated token account for the mint; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
+| `call_with_grant` | Grantee | See [Calls](#calls) | Calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
+| `fund_grant` | Device, payer | Signer is a device; the grant's `account` is this account; the grant is for this mint; source is the vault's associated token account for the mint; destination is the grant vault's associated token account for the mint, created by the payer if missing | Transfers tokens from the vault to the grant vault |
+| `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; source is a token account of the mint owned by the grant vault; destination is the vault's associated token account for the mint | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
+| `device_call` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
 
 `issue_grant` checks the program list after the recipients, in this
 order: at most `MAX_PROGRAMS` entries (`TooManyPrograms`), no duplicates
@@ -68,6 +83,11 @@ order: at most `MAX_PROGRAMS` entries (`TooManyPrograms`), no duplicates
 (`CallsNeedTokenGrant`), and no entry in `FORBIDDEN_PROGRAMS`
 (`ForbiddenProgram`). Both constants are in
 [constants.rs](../programs/account_custody/src/constants.rs).
+
+A grant with a non empty `programs` list is a call grant. `spend_sol`
+and `spend_token` refuse it (`CallGrantCannotTransfer`), so its agent
+can only call. A grant with no programs is a transfer grant and cannot
+call.
 
 The spend rules live in `Grant::spend` and run in this order:
 
@@ -85,16 +105,93 @@ The error names are those of `CustodyError` in
 [errors.rs](../programs/account_custody/src/errors.rs). Counters use
 checked arithmetic and fail with `Overflow`.
 
-The only programs the program calls are the system program, to create
-accounts and transfer SOL, and the SPL Token program, for
-`transfer_checked`. Anchor checks both program ids. The vault signs
-only these transfers.
+Outside `call_with_grant` and `device_call`, the only programs the
+program calls are the system program, to create accounts and transfer
+SOL, the SPL Token program, for `transfer_checked` and `close_account`,
+and the associated token account program, to create a grant vault token
+account. Anchor checks every one of these program ids. The vault signs
+only transfers. A grant vault signs only `sweep_grant_vault` transfers
+and closes, and the calls.
+
+## Calls
+
+`call_with_grant` and `device_call` forward their remaining accounts, in
+order and with their signer and writable flags, to the target program,
+mark the grant vault as a signer, and invoke the target with the grant
+vault seeds. Neither ever signs with the vault, so a call reaches only
+what the grant vault holds. A position a call opens in another program
+belongs to that grant vault, and no other grant can sign for it.
+
+`device_call` checks only that the signer is a device and that the
+target is executable. It applies no cap, so a device can unwind what an
+agent opened.
+
+`call_with_grant` checks, in this order:
+
+1. The grant's `account` is this account (Anchor's `ConstraintHasOne`)
+   and the signer is its grantee (`NotGrantee`).
+2. The grant vault derives from this account and the grant's id.
+3. The target is executable and listed in the grant's `programs`
+   (`ProgramNotAllowed`). An empty list, a transfer grant, allows no
+   call.
+4. The grant's generation equals the account's (`GrantDead`).
+5. The current unix timestamp is at or before `expires_at`
+   (`GrantExpired`).
+
+Before the call it records a snapshot of:
+
+- the grant vault's lamports;
+- every remaining account owned by SPL Token or Token-2022 that parses
+  as a token account whose token owner is the grant vault: its address,
+  token program, mint, amount, delegate, delegated amount, close
+  authority and lamports. For a native SOL account the lamports recorded
+  are its lamports minus its amount. An address listed more than once is
+  recorded once.
+
+After the call it verifies, in this order:
+
+1. The grant vault is still owned by the system program and holds no
+   data (`VaultChanged`).
+2. The grant vault holds at least as many lamports as before
+   (`UnexpectedOutflow`).
+3. Each recorded token account still parses as a token account of the
+   grant vault under the same token program, with the same mint,
+   delegate and close authority, and a delegated amount no larger than
+   before (`VaultChanged`). A closed or reassigned account fails this
+   check.
+4. Each recorded token account holds at least as many lamports as
+   before, counted as above (`UnexpectedOutflow`).
+5. Each recorded token account of a mint other than the grant's holds at
+   least as many tokens as before (`UnexpectedOutflow`).
+
+The net outflow is the recorded total of the grant's mint minus its
+total after the call, or zero when the total did not fall. Tokens that
+come in offset tokens that go out within the same call, but never raise
+`remaining`. A call with no net outflow is allowed and changes nothing.
+A net outflow above zero must be at most `per_call_cap`
+(`PerCallCapExceeded`) and at most `remaining` (`CapExceeded`), and
+lowers `remaining`. Recipients do not apply to calls. Any failure
+reverts the whole call.
+
+The target cannot call back into this program: the runtime refuses
+reentry into a program already on the call stack.
+
+## Grant vaults
+
+A device moves tokens of the grant's mint into the grant vault with
+`fund_grant`. A call grant's agent works only with what is there.
+`sweep_grant_vault` takes a grant id, not a grant, so it works on a live,
+dead or closed grant's grant vault. It moves one mint at a time and
+closes that token account, and moves any lamports of the grant vault to
+the vault. `fund_grant` and `sweep_grant_vault` handle SPL Token only.
+Anything else a grant vault holds, such as a position in another
+program or a Token-2022 balance, a device moves with `device_call`.
 
 ## Grant validation
 
 A `Grant` is passed as `Account<Grant>` with `has_one = account`.
 Anchor checks its owner and discriminator. It is not checked against
-its seeds on a spend or a close.
+its seeds on a spend, a call, a fund or a close.
 [Security](security.md#grant-and-account-substitution) explains why
 this is sufficient.
 
@@ -140,5 +237,5 @@ What is dropped, and why:
   input to an agent spend of the same UTxO. A Solana transaction writes
   to accounts instead of consuming UTxOs, so none are needed.
 
-v1 leaves out contract calls, Token-2022 mints, passkey (secp256r1)
+v1 leaves out Token-2022 mints, passkey (secp256r1)
 devices, staking and in-place grant renewal.

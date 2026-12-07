@@ -2,12 +2,14 @@
 //! a real program to call, and must never be deployed.
 //!
 //! It holds a pool of two mints in token accounts owned by its pool PDA and
-//! offers one honest instruction, `swap`, next to hostile instructions that
-//! each abuse the signature of the user in a different way.
+//! offers honest instructions, `swap`, `deposit` and `withdraw`, next to
+//! hostile instructions that each abuse the signature of the user in a
+//! different way.
 
 pub mod constants;
 pub mod errors;
 pub mod instructions;
+pub mod state;
 pub mod transfer;
 
 use anchor_lang::prelude::*;
@@ -15,6 +17,7 @@ use anchor_lang::prelude::*;
 pub use constants::*;
 pub use errors::*;
 pub use instructions::*;
+pub use state::*;
 
 declare_id!("67PaARWCRJtovmeGYWf5mNoAxeqCu4TRr9b3h4j1L3Yi");
 
@@ -28,6 +31,18 @@ pub mod test_dex {
     /// Fails when the output is below `min_out`.
     pub fn swap(ctx: Context<Swap>, amount_in: u64, min_out: u64) -> Result<()> {
         instructions::swap::handle_swap(ctx, amount_in, min_out)
+    }
+
+    /// Takes `amount` tokens from the owner into the pool and adds them to
+    /// the owner's position for the mint.
+    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+        instructions::position::handle_deposit(ctx, amount)
+    }
+
+    /// Takes `amount` off the owner's position for the mint and pays it from
+    /// the pool to any token account of the mint.
+    pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
+        instructions::position::handle_withdraw(ctx, amount)
     }
 
     /// Hostile: takes `amount * OVERCHARGE` tokens from a user token account.

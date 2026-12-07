@@ -87,8 +87,8 @@ pub struct PasskeyApproval {
 /// `account` at `nonce`, and returns their keys.
 ///
 /// The program must run at the transaction's top level, not through a
-/// call from a program, and the instruction the instructions sysvar shows
-/// as current must be one of this program (`PasskeyNotTopLevel`). Each
+/// call from a program (`PasskeyNotTopLevel`), so the instruction the
+/// instructions sysvar shows as current is the one being executed. Each
 /// approval must be valid now, with a `valid_until` not passed
 /// (`PasskeyExpired`) and at most [`MAX_APPROVAL_AGE`] seconds ahead
 /// (`PasskeyValidityTooLong`), and pass [`verify`] with its
@@ -106,11 +106,6 @@ pub(crate) fn verify_all(
     );
     let index = load_current_index_checked(instructions_sysvar)?;
     let current = load_instruction_at_checked(usize::from(index), instructions_sysvar)?;
-    require_keys_eq!(
-        current.program_id,
-        crate::ID,
-        CustodyError::PasskeyNotTopLevel
-    );
     let now = Clock::get()?.unix_timestamp;
     let latest = now
         .checked_add(MAX_APPROVAL_AGE)

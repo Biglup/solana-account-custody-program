@@ -1442,6 +1442,14 @@ const COMPUTE_UNIT_LIMIT: u32 = 400_000;
 /// Compute unit price, in micro lamports, the worst case transactions set.
 const COMPUTE_UNIT_PRICE: u64 = 10_000;
 
+/// Bytes the compute unit limit and price instructions add to a
+/// transaction.
+const COMPUTE_BUDGET_BYTES: usize = 52;
+
+/// Bytes a relayer fee payer that is not a device adds to a transaction:
+/// its signature and its key.
+const RELAYER_BYTES: usize = 96;
+
 /// Where a worst case assertion is made. A native app does not run in a
 /// frame, so an app origin and a cross origin frame do not occur together.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1580,7 +1588,8 @@ fn worst_case_ixs(
 /// Sends the worst case approval of `ix` in `case` paid by `fee_payer` as a
 /// version 0 transaction with a lookup table, and returns the sizes of the
 /// same instructions as a legacy transaction and as that version 0
-/// transaction.
+/// transaction. Asserts that the compute budget instructions add
+/// [`COMPUTE_BUDGET_BYTES`].
 ///
 /// LiteSVM accepts transactions larger than [`PACKET_DATA_SIZE`], so the
 /// instructions run whatever their size, and the returned sizes show which
@@ -1595,8 +1604,13 @@ fn send_worst_case(
     let (payer, signers) = account.signers(fee_payer);
     let ixs = worst_case_ixs(svm, account, ix, case, &payer.pubkey());
     let legacy = Transaction::new_with_payer(&ixs, Some(&payer.pubkey()));
+    let unbudgeted = Transaction::new_with_payer(&ixs[..2], Some(&payer.pubkey()));
     let tx = v0_transaction(svm, &ixs, payer, &signers);
     let sizes = (transaction_size(&legacy.into()), transaction_size(&tx));
+    assert_eq!(
+        sizes.0 - transaction_size(&unbudgeted.into()),
+        COMPUTE_BUDGET_BYTES
+    );
     svm.send_transaction(tx)
         .expect("worst case transaction failed");
     svm.expire_blockhash();
@@ -1605,6 +1619,9 @@ fn send_worst_case(
 
 #[test]
 fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
+    use FeePayer::{Device, Relayer};
+    use WorstCase::{AndroidApp, CrossOriginFrame};
+
     let mut svm = setup_with_test_hook();
     let account = quorum_account(&mut svm, 3);
     let (mint, source) =
@@ -1615,9 +1632,9 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
     let keys = |count: usize| (0..count).map(|_| Pubkey::new_unique()).collect();
     let mut sizes = Vec::new();
 
-    let runs = [WorstCase::AndroidApp, WorstCase::CrossOriginFrame]
+    let runs = [AndroidApp, CrossOriginFrame]
         .into_iter()
-        .flat_map(|case| [(case, FeePayer::Device), (case, FeePayer::Relayer)]);
+        .flat_map(|case| [(case, Device), (case, Relayer)]);
 
     for (run, (case, fee_payer)) in runs.enumerate() {
         let payer = account.signers(fee_payer).0.pubkey();
@@ -1757,347 +1774,132 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
         }
     }
 
+    let size = |name: &str, case: WorstCase, fee_payer: FeePayer| {
+        sizes
+            .iter()
+            .find(|run| (run.0, run.1, run.2) == (name, case, fee_payer))
+            .map(|run| (run.3, run.4))
+            .expect("instruction not run")
+    };
+    let fits = |case: WorstCase| -> Vec<(&str, [bool; 4])> {
+        sizes
+            .iter()
+            .filter(|run| (run.1, run.2) == (case, Device))
+            .map(|&(name, _, _, legacy, v0)| {
+                let (relayed_legacy, relayed_v0) = size(name, case, Relayer);
+                let totals = [legacy, v0, relayed_legacy, relayed_v0];
+                (name, totals.map(|total| total <= PACKET_DATA_SIZE))
+            })
+            .collect()
+    };
+    for &(name, case, fee_payer, legacy, v0) in &sizes {
+        if fee_payer == Relayer {
+            let (device_legacy, device_v0) = size(name, case, Device);
+            assert_eq!(
+                (legacy - device_legacy, v0 - device_v0),
+                (RELAYER_BYTES, RELAYER_BYTES)
+            );
+        }
+    }
+
     assert_eq!(
-        sizes,
+        fits(AndroidApp),
         [
-            (
-                "set_devices",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1207,
-                1181
-            ),
-            (
-                "withdraw_sol",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1039,
-                920
-            ),
-            (
-                "withdraw_token",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1204,
-                930
-            ),
+            ("set_devices", [true, true, false, false]),
+            ("withdraw_sol", [true, true, true, true]),
+            ("withdraw_token", [true, true, false, true]),
             (
                 "issue_grant of a transfer grant",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1232,
-                1144
+                [true, true, false, false]
             ),
+            ("issue_grant of a call grant", [true, true, false, false]),
+            ("renew_grant of a transfer grant", [true, true, true, true]),
+            ("renew_grant of a call grant", [true, true, true, true]),
+            ("fund_grant", [false, true, false, true]),
+            ("device_call", [true, true, true, true]),
+            ("stake_sol", [false, true, false, true]),
+            ("deactivate_stake", [true, true, true, true]),
+            ("withdraw_stake", [true, true, true, true]),
+        ]
+    );
+    assert_eq!(
+        fits(CrossOriginFrame),
+        [
+            ("set_devices", [false, false, false, false]),
+            ("withdraw_sol", [true, true, true, true]),
+            ("withdraw_token", [false, true, false, true]),
             (
-                "issue_grant of a call grant",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1232,
-                1144
+                "issue_grant of a transfer grant",
+                [false, true, false, false]
             ),
+            ("issue_grant of a call grant", [false, true, false, false]),
             (
                 "renew_grant of a transfer grant",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1133,
-                1076
+                [true, true, false, false]
             ),
-            (
-                "renew_grant of a call grant",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1133,
-                1076
-            ),
-            (
-                "fund_grant",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1337,
-                939
-            ),
-            (
-                "device_call",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1056,
-                937
-            ),
-            (
-                "stake_sol",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1241,
-                936
-            ),
-            (
-                "deactivate_stake",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1068,
-                918
-            ),
-            (
-                "withdraw_stake",
-                WorstCase::AndroidApp,
-                FeePayer::Device,
-                1109,
-                928
-            ),
-            (
-                "set_devices",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1303,
-                1277
-            ),
-            (
-                "withdraw_sol",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1135,
-                1016
-            ),
-            (
-                "withdraw_token",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1300,
-                1026
-            ),
+            ("renew_grant of a call grant", [true, true, false, false]),
+            ("fund_grant", [false, true, false, true]),
+            ("device_call", [true, true, true, true]),
+            ("stake_sol", [false, true, false, true]),
+            ("deactivate_stake", [true, true, false, true]),
+            ("withdraw_stake", [true, true, false, true]),
+        ]
+    );
+    let over: Vec<_> = sizes
+        .iter()
+        .filter(|run| run.4 > PACKET_DATA_SIZE)
+        .map(|run| (run.0, run.1, run.2, run.4))
+        .collect();
+    assert_eq!(
+        over,
+        [
+            ("set_devices", AndroidApp, Relayer, 1277),
+            ("issue_grant of a transfer grant", AndroidApp, Relayer, 1240),
+            ("issue_grant of a call grant", AndroidApp, Relayer, 1240),
+            ("set_devices", CrossOriginFrame, Device, 1259),
+            ("set_devices", CrossOriginFrame, Relayer, 1355),
             (
                 "issue_grant of a transfer grant",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1328,
-                1240
-            ),
-            (
-                "issue_grant of a call grant",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1328,
-                1240
-            ),
-            (
-                "renew_grant of a transfer grant",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1229,
-                1172
-            ),
-            (
-                "renew_grant of a call grant",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1229,
-                1172
-            ),
-            (
-                "fund_grant",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1433,
-                1035
-            ),
-            (
-                "device_call",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1152,
-                1033
-            ),
-            (
-                "stake_sol",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1337,
-                1032
-            ),
-            (
-                "deactivate_stake",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1164,
-                1014
-            ),
-            (
-                "withdraw_stake",
-                WorstCase::AndroidApp,
-                FeePayer::Relayer,
-                1205,
-                1024
-            ),
-            (
-                "set_devices",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1285,
-                1259
-            ),
-            (
-                "withdraw_sol",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1117,
-                998
-            ),
-            (
-                "withdraw_token",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1282,
-                1008
-            ),
-            (
-                "issue_grant of a transfer grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1310,
-                1222
-            ),
-            (
-                "issue_grant of a call grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1310,
-                1222
-            ),
-            (
-                "renew_grant of a transfer grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1211,
-                1154
-            ),
-            (
-                "renew_grant of a call grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1211,
-                1154
-            ),
-            (
-                "fund_grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1415,
-                1017
-            ),
-            (
-                "device_call",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1134,
-                1015
-            ),
-            (
-                "stake_sol",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1319,
-                1014
-            ),
-            (
-                "deactivate_stake",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1146,
-                996
-            ),
-            (
-                "withdraw_stake",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Device,
-                1187,
-                1006
-            ),
-            (
-                "set_devices",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1381,
-                1355
-            ),
-            (
-                "withdraw_sol",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1213,
-                1094
-            ),
-            (
-                "withdraw_token",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1378,
-                1104
-            ),
-            (
-                "issue_grant of a transfer grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1406,
+                CrossOriginFrame,
+                Relayer,
                 1318
             ),
             (
                 "issue_grant of a call grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1406,
+                CrossOriginFrame,
+                Relayer,
                 1318
             ),
             (
                 "renew_grant of a transfer grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1307,
+                CrossOriginFrame,
+                Relayer,
                 1250
             ),
             (
                 "renew_grant of a call grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1307,
+                CrossOriginFrame,
+                Relayer,
                 1250
-            ),
-            (
-                "fund_grant",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1511,
-                1113
-            ),
-            (
-                "device_call",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1230,
-                1111
-            ),
-            (
-                "stake_sol",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1415,
-                1110
-            ),
-            (
-                "deactivate_stake",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1242,
-                1092
-            ),
-            (
-                "withdraw_stake",
-                WorstCase::CrossOriginFrame,
-                FeePayer::Relayer,
-                1283,
-                1102
             ),
         ]
     );
+    let always_fit = [
+        "withdraw_sol",
+        "withdraw_token",
+        "fund_grant",
+        "device_call",
+        "stake_sol",
+        "deactivate_stake",
+        "withdraw_stake",
+    ];
+    let largest = sizes
+        .iter()
+        .filter(|run| always_fit.contains(&run.0))
+        .map(|run| run.4)
+        .max()
+        .expect("no run");
+    assert_eq!(PACKET_DATA_SIZE - largest, 119);
     assert_eq!(hook_counter(&svm, &mint).transfers, 8);
 }
 

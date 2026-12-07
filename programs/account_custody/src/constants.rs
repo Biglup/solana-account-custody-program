@@ -59,12 +59,8 @@ pub const MAX_PASSKEYS: usize = 1;
 
 /// Highest threshold an account can set.
 ///
-/// Its costliest quorum, two Ed25519 signers, one of them paying the fee,
-/// and one passkey with browser client data, fits every instruction that
-/// needs the threshold in one legacy transaction, with the largest
-/// arguments the program accepts. Other conditions, such as a relayer fee
-/// payer or compute budget instructions, need a version 0 transaction
-/// with a lookup table, and some need smaller arguments.
+/// Its costliest quorum fits every instruction that needs the threshold in
+/// one transaction; the sizes are in `docs/design.md#transaction-size`.
 pub const MAX_THRESHOLD: u8 = 3;
 
 /// Length of a passkey device key, a compressed P-256 public key.

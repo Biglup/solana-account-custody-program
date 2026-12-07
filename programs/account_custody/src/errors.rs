@@ -119,8 +119,7 @@ pub enum CustodyError {
     #[msg("Not enough device approvals")]
     NotEnoughApprovals,
     /// A passkey approval was given while the program does not run at the
-    /// transaction's top level, or while the current instruction of the
-    /// transaction is not one of this program.
+    /// transaction's top level.
     #[msg("Passkey approvals need a top level instruction")]
     PasskeyNotTopLevel,
     /// A passkey approval points at an instruction that is missing or is not

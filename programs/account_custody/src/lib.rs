@@ -4,10 +4,11 @@
 //! deposit SOL or tokens of SPL Token or Token-2022 to, controlled by up to
 //! [`MAX_DEVICES`] device keys with full authority. Devices issue and renew
 //! grants that let agent keys move one asset out of the vault within a per
-//! call cap, a remaining cap, an expiry and an optional recipient list. A token
-//! grant that lists programs is a call grant instead: its agent key calls
-//! those programs with the grant's own grant vault as signer, bounded by
-//! the same caps, and devices fund and sweep that grant vault.
+//! call cap, a remaining cap that can refill every period, an expiry and an
+//! optional recipient list. A token grant that lists programs is a call
+//! grant instead: its agent key calls those programs with the grant's own
+//! grant vault as signer, bounded by the same caps, and devices fund and
+//! sweep that grant vault.
 
 pub mod call;
 pub mod constants;
@@ -61,7 +62,8 @@ pub mod account_custody {
     }
 
     /// Renews a live grant of the account, expired or not, with the terms in
-    /// `params` and its remaining cap set to `params.cap`. Any device may sign.
+    /// `params`, its remaining cap set to `params.cap` and a new period
+    /// starting now. Any device may sign.
     pub fn renew_grant(ctx: Context<RenewGrant>, params: RenewGrantParams) -> Result<()> {
         instructions::renew_grant::handle_renew_grant(ctx, params)
     }
@@ -92,8 +94,8 @@ pub mod account_custody {
 
     /// Calls a program in the grant program list with `data` and the
     /// remaining accounts, with the grant vault as signer, and lowers the
-    /// grant remaining cap by the net outflow of the grant's mint. Only the
-    /// grantee may sign.
+    /// grant remaining cap, refilled first when a period has passed, by the
+    /// net outflow of the grant's mint. Only the grantee may sign.
     pub fn call_with_grant<'info>(
         ctx: Context<'info, CallWithGrant<'info>>,
         data: Vec<u8>,

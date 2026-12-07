@@ -3,7 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS},
+    constants::{FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS, MIN_PERIOD},
     errors::CustodyError,
 };
 
@@ -65,8 +65,16 @@ pub struct Grant {
     pub mint: Option<Pubkey>,
     /// Maximum amount a single spend can move.
     pub per_call_cap: u64,
+    /// Amount the remaining cap is set to at issue, at renewal and at every
+    /// refill.
+    pub cap: u64,
     /// Amount left to spend.
     pub remaining: u64,
+    /// Seconds after which the remaining cap refills to the cap. Zero never
+    /// refills.
+    pub period: i64,
+    /// Unix timestamp at which the current period started.
+    pub last_reset: i64,
     /// Unix timestamp after which the grant can no longer be spent.
     pub expires_at: i64,
     /// Allowed recipients. Empty allows any recipient.
@@ -85,15 +93,20 @@ impl Grant {
     /// Checks the terms of a grant issued or renewed at unix timestamp
     /// `now`, with its full cap remaining.
     ///
-    /// The per call cap must be greater than zero and at most the remaining
-    /// cap, the expiry in the future and the recipients at most
+    /// The per call cap must be greater than zero and at most the cap, the
+    /// period zero or at least [`MIN_PERIOD`], the expiry in the future and
+    /// the recipients at most
     /// [`MAX_RECIPIENTS`] distinct keys. The programs must be at most
     /// [`MAX_PROGRAMS`] distinct keys, none of them in
     /// [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
     pub fn check_terms(&self, now: i64) -> Result<()> {
         require!(
-            self.per_call_cap > 0 && self.per_call_cap <= self.remaining,
+            self.per_call_cap > 0 && self.per_call_cap <= self.cap,
             CustodyError::InvalidCap
+        );
+        require!(
+            self.period == 0 || self.period >= MIN_PERIOD,
+            CustodyError::InvalidPeriod
         );
         require!(self.expires_at > now, CustodyError::InvalidExpiry);
         require!(
@@ -133,11 +146,40 @@ impl Grant {
         Ok(())
     }
 
+    /// Refills the remaining cap to the cap when a whole period has passed
+    /// since the last reset at unix timestamp `now`.
+    ///
+    /// With a period above zero and `now` at or after `last_reset + period`,
+    /// the remaining cap is set to the cap and `last_reset` advances by the
+    /// whole periods passed, so the periods stay aligned to the first one.
+    pub fn refill(&mut self, now: i64) -> Result<()> {
+        if self.period == 0 {
+            return Ok(());
+        }
+        let elapsed = now
+            .checked_sub(self.last_reset)
+            .ok_or(CustodyError::Overflow)?;
+        if elapsed < self.period {
+            return Ok(());
+        }
+        let passed = self
+            .period
+            .checked_mul(elapsed / self.period)
+            .ok_or(CustodyError::Overflow)?;
+        self.last_reset = self
+            .last_reset
+            .checked_add(passed)
+            .ok_or(CustodyError::Overflow)?;
+        self.remaining = self.cap;
+        Ok(())
+    }
+
     /// Lowers the remaining cap by `amount` sent to `recipient` at unix
     /// timestamp `now`.
     ///
-    /// The grant must be live, `amount` must be greater than zero and within
-    /// both caps, and `recipient` must be listed when the list is not empty.
+    /// The grant must be live. It then refills with [`Grant::refill`], and
+    /// `amount` must be greater than zero and within both caps, and
+    /// `recipient` must be listed when the list is not empty.
     pub fn spend(
         &mut self,
         account: &CustodyAccount,
@@ -146,6 +188,7 @@ impl Grant {
         recipient: &Pubkey,
     ) -> Result<()> {
         self.check_live(account, now)?;
+        self.refill(now)?;
         require!(amount > 0, CustodyError::ZeroAmount);
         require!(
             amount <= self.per_call_cap,
@@ -172,6 +215,9 @@ mod tests {
     /// Expiry of every test grant.
     const EXPIRES_AT: i64 = 1_000;
 
+    /// Period of the refilling test grants.
+    const PERIOD: i64 = 60;
+
     /// Returns an account at `generation`.
     fn account(generation: u64) -> CustodyAccount {
         CustodyAccount {
@@ -193,7 +239,10 @@ mod tests {
             generation,
             mint: None,
             per_call_cap: 1,
+            cap: 1,
             remaining: 1,
+            period: 0,
+            last_reset: 0,
             expires_at: EXPIRES_AT,
             recipients: vec![],
             programs: vec![],
@@ -233,5 +282,98 @@ mod tests {
         let result = grant.spend(&account(1), EXPIRES_AT + 1, 1, &Pubkey::new_unique());
 
         assert_eq!(result, Err(CustodyError::GrantDead.into()));
+    }
+
+    /// Returns a grant with a cap of 5 refilling every `period` seconds from
+    /// timestamp 0, with nothing left.
+    fn spent_grant(period: i64) -> Grant {
+        Grant {
+            cap: 5,
+            remaining: 0,
+            period,
+            ..grant(0)
+        }
+    }
+
+    #[test]
+    fn refill_waits_for_whole_period() {
+        let mut grant = spent_grant(PERIOD);
+
+        grant.refill(PERIOD - 1).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (0, 0));
+    }
+
+    #[test]
+    fn refill_at_exact_boundary() {
+        let mut grant = spent_grant(PERIOD);
+
+        grant.refill(PERIOD).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (5, PERIOD));
+    }
+
+    #[test]
+    fn refill_skips_whole_periods() {
+        let mut grant = spent_grant(PERIOD);
+
+        grant.refill(3 * PERIOD + 7).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (5, 3 * PERIOD));
+    }
+
+    #[test]
+    fn refill_never_happens_with_zero_period() {
+        let mut grant = spent_grant(0);
+
+        grant.refill(i64::MAX).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (0, 0));
+    }
+
+    #[test]
+    fn refill_does_not_raise_remaining_within_period() {
+        let mut grant = spent_grant(PERIOD);
+        grant.refill(PERIOD).expect("refill failed");
+        grant.remaining = 2;
+
+        grant.refill(2 * PERIOD - 1).expect("refill failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (2, PERIOD));
+    }
+
+    #[test]
+    fn spend_refills_before_cap_check() {
+        let mut grant = Grant {
+            per_call_cap: 5,
+            ..spent_grant(PERIOD)
+        };
+
+        grant
+            .spend(&account(0), PERIOD, 5, &Pubkey::new_unique())
+            .expect("spend failed");
+
+        assert_eq!((grant.remaining, grant.last_reset), (0, PERIOD));
+    }
+
+    #[test]
+    fn check_terms_refuses_short_or_negative_period() {
+        for period in [-1, 1, MIN_PERIOD - 1] {
+            let grant = Grant { period, ..grant(0) };
+
+            assert_eq!(
+                grant.check_terms(0),
+                Err(CustodyError::InvalidPeriod.into())
+            );
+        }
+    }
+
+    #[test]
+    fn check_terms_accepts_zero_or_minimum_period() {
+        for period in [0, MIN_PERIOD] {
+            let grant = Grant { period, ..grant(0) };
+
+            grant.check_terms(0).expect("check_terms failed");
+        }
     }
 }

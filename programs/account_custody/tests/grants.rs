@@ -6,7 +6,7 @@ mod common;
 
 use account_custody::{
     CustodyAccount, CustodyError, Grant, IssueGrantParams, RenewGrantParams, MAX_PROGRAMS,
-    MAX_RECIPIENTS,
+    MAX_RECIPIENTS, MIN_PERIOD,
 };
 use anchor_lang::{
     error::ErrorCode,
@@ -30,6 +30,7 @@ fn sol_params(svm: &LiteSVM) -> IssueGrantParams {
         mint: None,
         per_call_cap: 100,
         cap: 1_000,
+        period: 0,
         expires_at: now(svm) + LIFETIME,
         recipients: vec![],
         programs: vec![],
@@ -52,12 +53,14 @@ fn call_params(svm: &LiteSVM) -> IssueGrantParams {
     }
 }
 
-/// Returns renewal terms of a transfer grant with higher caps, one listed
-/// recipient and an expiry twice [`LIFETIME`] from now.
+/// Returns renewal terms of a transfer grant with higher caps, a cap that
+/// refills every [`MIN_PERIOD`], one listed recipient and an expiry twice
+/// [`LIFETIME`] from now.
 fn renew_params(svm: &LiteSVM) -> RenewGrantParams {
     RenewGrantParams {
         per_call_cap: 200,
         cap: 2_000,
+        period: MIN_PERIOD,
         expires_at: now(svm) + 2 * LIFETIME,
         recipients: vec![Pubkey::new_unique()],
         programs: vec![],
@@ -88,6 +91,7 @@ fn issues_grant_with_every_field() {
         mint: Some(Pubkey::new_unique()),
         per_call_cap: 100,
         cap: 250,
+        period: 86_400,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![Pubkey::new_unique(), Pubkey::new_unique()],
         programs: vec![Pubkey::new_unique()],
@@ -111,7 +115,10 @@ fn issues_grant_with_every_field() {
     assert_eq!(grant.generation, 1);
     assert_eq!(grant.mint, params.mint);
     assert_eq!(grant.per_call_cap, params.per_call_cap);
+    assert_eq!(grant.cap, params.cap);
     assert_eq!(grant.remaining, params.cap);
+    assert_eq!(grant.period, params.period);
+    assert_eq!(grant.last_reset, now(&svm));
     assert_eq!(grant.expires_at, params.expires_at);
     assert_eq!(grant.recipients, params.recipients);
     assert_eq!(grant.programs, params.programs);
@@ -297,6 +304,47 @@ fn issues_grant_with_per_call_cap_equal_to_cap() {
 
     let grant: Grant = fetch(&svm, &address);
     assert_eq!(grant.per_call_cap, grant.remaining);
+}
+
+#[test]
+fn rejects_period_shorter_than_minimum() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+
+    for period in [-1, 1, MIN_PERIOD - 1] {
+        let params = IssueGrantParams {
+            period,
+            ..sol_params(&svm)
+        };
+        let ix = issue_grant_ix(
+            &fixture.owner.pubkey(),
+            &fixture.owner.pubkey(),
+            &fixture.address,
+            0,
+            params,
+        );
+
+        assert_custody_error(
+            send(&mut svm, &[ix], &fixture.owner, &[]),
+            CustodyError::InvalidPeriod,
+        );
+    }
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
+}
+
+#[test]
+fn issues_grant_with_minimum_period() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        period: MIN_PERIOD,
+        ..sol_params(&svm)
+    };
+
+    let address = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
+
+    let grant: Grant = fetch(&svm, &address);
+    assert_eq!(grant.period, MIN_PERIOD);
 }
 
 #[test]
@@ -523,6 +571,8 @@ fn renew_extends_expiry_and_resets_remaining() {
         issued.per_call_cap,
     );
     send(&mut svm, &[ix], &grantee, &[]).expect("spend_sol failed");
+    let renewed_at = now(&svm) + 1;
+    warp_to(&mut svm, renewed_at);
     let params = renew_params(&svm);
 
     renew(
@@ -542,7 +592,10 @@ fn renew_extends_expiry_and_resets_remaining() {
     assert_eq!(grant.generation, 0);
     assert_eq!(grant.mint, None);
     assert_eq!(grant.per_call_cap, params.per_call_cap);
+    assert_eq!(grant.cap, params.cap);
     assert_eq!(grant.remaining, params.cap);
+    assert_eq!(grant.period, params.period);
+    assert_eq!(grant.last_reset, renewed_at);
     assert_eq!(grant.expires_at, params.expires_at);
     assert_eq!(grant.recipients, params.recipients);
     assert_eq!(grant.programs, params.programs);
@@ -555,7 +608,11 @@ fn renew_extends_expiry_and_resets_remaining() {
 fn renews_expired_grant() {
     let mut svm = setup();
     let fixture = account_with_two_devices(&mut svm);
-    let issued = token_params(&svm);
+    let grantee = funded_keypair(&mut svm);
+    let issued = IssueGrantParams {
+        grantee: grantee.pubkey(),
+        ..sol_params(&svm)
+    };
     let grant = issue_grant(
         &mut svm,
         &fixture.owner,
@@ -563,8 +620,13 @@ fn renews_expired_grant() {
         0,
         issued.clone(),
     );
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &fixture.vault, FUNDED_LAMPORTS / 2);
     warp_to(&mut svm, issued.expires_at + 1);
-    let params = renew_params(&svm);
+    let params = RenewGrantParams {
+        recipients: vec![grantee.pubkey()],
+        ..renew_params(&svm)
+    };
 
     renew(
         &mut svm,
@@ -575,11 +637,20 @@ fn renews_expired_grant() {
     )
     .expect("renew_grant failed");
 
-    let grant: Grant = fetch(&svm, &grant);
-    assert_eq!(grant.mint, issued.mint);
-    assert_eq!(grant.remaining, params.cap);
-    assert_eq!(grant.expires_at, params.expires_at);
-    assert!(grant.expires_at > now(&svm));
+    let state: Grant = fetch(&svm, &grant);
+    assert_eq!(state.remaining, params.cap);
+    assert_eq!(state.expires_at, params.expires_at);
+    assert!(state.expires_at > now(&svm));
+    let ix = spend_sol_ix(
+        &grantee.pubkey(),
+        &fixture.address,
+        &grant,
+        &grantee.pubkey(),
+        params.per_call_cap,
+    );
+    send(&mut svm, &[ix], &grantee, &[]).expect("spend_sol failed");
+    let state: Grant = fetch(&svm, &grant);
+    assert_eq!(state.remaining, params.cap - params.per_call_cap);
 }
 
 #[test]
@@ -680,6 +751,25 @@ fn rejects_renewal_with_expiry_not_in_future() {
     assert_custody_error(
         renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
         CustodyError::InvalidExpiry,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_with_period_shorter_than_minimum() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = sol_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = RenewGrantParams {
+        period: MIN_PERIOD - 1,
+        ..renew_params(&svm)
+    };
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::InvalidPeriod,
     );
     assert_eq!(svm.get_account(&grant), before);
 }

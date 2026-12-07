@@ -17,7 +17,9 @@ changes while the user adds and removes devices.
 Any device has full authority over the account. An agent holds a grant:
 a permission for one grantee key to move one asset, SOL or one token
 mint, out of the vault. A grant is bounded by a per call cap, a remaining cap,
-an expiry and a recipient list. The program checks the grant on every
+an expiry and a recipient list. A grant with a period refills its
+remaining cap to its cap once every period, which gives an agent a
+daily or weekly budget. The program checks the grant on every
 spend. Any device can renew or close one grant, or revoke every grant
 at once.
 
@@ -73,7 +75,7 @@ flowchart LR
     account["CustodyAccount<br/>owner, devices, generation"]
     vault["Vault<br/>SOL, authority of token accounts"]
     ata["Vault token accounts<br/>one per mint"]
-    grant["Grant<br/>grantee, asset, caps, expiry, recipients, programs"]
+    grant["Grant<br/>grantee, asset, caps, period, expiry, recipients, programs"]
     grantVault["Grant vault<br/>signer of calls, authority of its token accounts"]
     owner -- "seeds" --> account
     account -- "seeds" --> vault
@@ -101,8 +103,8 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 | `set_devices` | Any device | Replaces the device list with 1 to 8 distinct keys. |
 | `withdraw_sol` | Any device | Transfers lamports from the vault to any address. |
 | `withdraw_token` | Any device | Transfers tokens from the vault's associated token account to any token account of the same mint. |
-| `issue_grant` | Any device and payer | Creates a grant at the account's next grant id, under the current generation. |
-| `renew_grant` | Any device | Replaces a live grant's caps, expiry, recipients and programs and sets its remaining cap to the new cap. The grant may be expired. It keeps its id, grantee, mint and generation, and stays a transfer grant or a call grant. |
+| `issue_grant` | Any device and payer | Creates a grant at the account's next grant id, under the current generation, with its first period starting now. |
+| `renew_grant` | Any device | Replaces a live grant's caps, period, expiry, recipients and programs, sets its remaining cap to the new cap and starts a new period now. The grant may be expired. It keeps its id, grantee, mint and generation, and stays a transfer grant or a call grant. |
 | `close_grant` | Any device | Closes a grant, live or dead, and moves its rent to the vault. |
 | `revoke_all_grants` | Any device | Raises the account's generation, which kills every grant issued before. |
 | `spend_sol` | Grantee | Transfers lamports from the vault to a system account under a SOL transfer grant. |
@@ -130,8 +132,9 @@ details are in [Design](docs/design.md#token-programs).
 
 ## Bounds
 
-Caps, expiry, recipients, programs, the device list and the token
-program are bounded as listed in the [overview](docs/overview.md#bounds).
+Caps, periods, expiry, recipients, programs, the device list and the
+token program are bounded as listed in the
+[overview](docs/overview.md#bounds).
 
 ## Quick start
 

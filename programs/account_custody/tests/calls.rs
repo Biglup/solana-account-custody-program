@@ -9,7 +9,7 @@
 
 mod common;
 
-use account_custody::{CustodyError, Grant, IssueGrantParams};
+use account_custody::{CustodyError, Grant, IssueGrantParams, RenewGrantParams};
 use anchor_lang::{
     error::ErrorCode,
     prelude::Pubkey,
@@ -46,6 +46,9 @@ const FEE_BASIS_POINTS: u16 = 100;
 
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
+
+/// Seconds after which the caps of the refilling test grants refill.
+const PERIOD: i64 = 600;
 
 /// An account holding mint A next to the test exchange pool.
 struct Holder {
@@ -111,6 +114,7 @@ fn call_params(
         mint: Some(holder.pool.mint_a),
         per_call_cap: PER_CALL_CAP,
         cap: CAP,
+        period: 0,
         expires_at: now(svm) + LIFETIME,
         recipients: vec![],
         programs,
@@ -169,6 +173,24 @@ fn call_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>
 fn caller(svm: &mut LiteSVM, programs: Vec<Pubkey>) -> (Holder, CallGrant) {
     let holder = holder(svm, &TOKEN_PROGRAM_ID);
     let grant = call_grant(svm, &holder, 0, programs);
+    (holder, grant)
+}
+
+/// Creates a holder and its grant 0 of mint A allowing calls to the test
+/// exchange, renewed so that its cap refills every [`PERIOD`] from now.
+fn periodic_caller(svm: &mut LiteSVM) -> (Holder, CallGrant) {
+    let (holder, grant) = caller(svm, vec![TEST_DEX_ID]);
+    let params = RenewGrantParams {
+        per_call_cap: PER_CALL_CAP,
+        cap: CAP,
+        period: PERIOD,
+        expires_at: now(svm) + LIFETIME,
+        recipients: vec![],
+        programs: vec![TEST_DEX_ID],
+    };
+    let owner = holder.fixture.owner.pubkey();
+    let ix = renew_grant_ix(&owner, &holder.fixture.address, &grant.grant, params);
+    send_as_device(svm, &holder, ix).expect("renew_grant failed");
     (holder, grant)
 }
 
@@ -387,6 +409,45 @@ fn spends_whole_cap_over_several_swaps() {
 }
 
 #[test]
+fn refills_call_cap_after_period() {
+    let mut svm = setup_with_test_dex();
+    let (holder, grant) = periodic_caller(&mut svm);
+    let renewed_at = now(&svm);
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("first call failed");
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("second call failed");
+    swap(&mut svm, &holder, &grant, CAP - 2 * PER_CALL_CAP).expect("last call failed");
+    warp_to(&mut svm, renewed_at + PERIOD);
+
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("call_with_grant failed");
+
+    let state: Grant = fetch(&svm, &grant.grant);
+    assert_eq!(state.remaining, CAP - PER_CALL_CAP);
+    assert_eq!(state.last_reset, renewed_at + PERIOD);
+    assert_eq!(
+        token_balance(&svm, &grant.grant_vault_a),
+        FUNDS - CAP - PER_CALL_CAP
+    );
+}
+
+#[test]
+fn rejects_call_outflow_before_period_ends() {
+    let mut svm = setup_with_test_dex();
+    let (holder, grant) = periodic_caller(&mut svm);
+    let renewed_at = now(&svm);
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("first call failed");
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("second call failed");
+    swap(&mut svm, &holder, &grant, CAP - 2 * PER_CALL_CAP).expect("last call failed");
+    warp_to(&mut svm, renewed_at + PERIOD - 1);
+
+    assert_custody_error(
+        swap(&mut svm, &holder, &grant, 1),
+        CustodyError::CapExceeded,
+    );
+    assert_eq!(token_balance(&svm, &grant.grant_vault_a), FUNDS - CAP);
+    assert_eq!(remaining(&svm, &grant.grant), 0);
+}
+
+#[test]
 fn allows_call_without_outflow() {
     let mut svm = setup_with_test_dex();
     let (holder, grant) = caller(&mut svm, vec![TEST_DEX_ID]);
@@ -563,6 +624,7 @@ fn sol_grant_cannot_allow_calls() {
         mint: None,
         per_call_cap: PER_CALL_CAP,
         cap: CAP,
+        period: 0,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
         programs: vec![TEST_DEX_ID],
@@ -1028,6 +1090,7 @@ fn extension_grant(
         mint: Some(mint),
         per_call_cap: PER_CALL_CAP,
         cap: CAP,
+        period: 0,
         expires_at: now(svm) + LIFETIME,
         recipients: vec![],
         programs: vec![TEST_DEX_ID],

@@ -16,7 +16,7 @@ why calls are signed by grant vaults in
 | --- | --- | --- |
 | `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `generation`, `next_grant_id`, its bump and the vault bump |
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
-| `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, `programs`, its bump |
+| `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `cap`, `remaining`, `period`, `last_reset`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | Associated token account of SPL Token or Token-2022 | The tokens of one mint |
 | Grant vault | System account with no data, one per grant id | What a call grant can use. It signs the grant's calls and is the authority of its own token accounts |
 | Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices, received in calls or sent by anyone |
@@ -69,20 +69,21 @@ checks it against the account's vault seeds and stored vault bump.
 | `set_devices` | Device | Signer is a device; 1 to 8 distinct devices | Replaces the device list |
 | `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
 | `withdraw_token` | Device | Signer is a device; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
-| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation and raises `next_grant_id` |
-| `renew_grant` | Device | Signer is a device; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `expires_at`, `recipients` and `programs`, and sets `remaining` to the new cap |
+| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; period 0 or at least 60 seconds; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation with `remaining` equal to `cap` and `last_reset` set to now, and raises `next_grant_id` |
+| `renew_grant` | Device | Signer is a device; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `cap`, `period`, `expires_at`, `recipients` and `programs`, sets `remaining` to the new cap and `last_reset` to now |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
-| `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
-| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
-| `call_with_grant` | Grantee | See [Calls](#calls) | Calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
+| `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers lamports to the destination |
+| `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers tokens to the destination |
+| `call_with_grant` | Grantee | See [Calls](#calls) | Refills the grant when a period has passed, calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
 | `fund_grant` | Device, payer | Signer is a device; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
 | `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
 | `device_call` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
 
 `issue_grant` and `renew_grant` check the new terms with the same rules,
 `Grant::check_terms`, in this order: both caps greater than zero and the
-per call cap at most the cap (`InvalidCap`), expiry in the future
+per call cap at most the cap (`InvalidCap`), a period of 0 or at least
+`MIN_PERIOD`, 60 seconds (`InvalidPeriod`), expiry in the future
 (`InvalidExpiry`), at most `MAX_RECIPIENTS` recipients
 (`TooManyRecipients`), no duplicate recipient (`DuplicateRecipient`),
 at most `MAX_PROGRAMS` programs (`TooManyPrograms`), no duplicate
@@ -96,7 +97,8 @@ changes the grant's `account`, `id`, `grantee`, `generation`, `mint` or
 bump, so the grant keeps its address and its grant vault. It refuses new
 terms that would turn a transfer grant into a call grant or the reverse
 (`GrantKindChanged`), checked before the issue rules. The new cap
-replaces `remaining` whatever was spent before.
+replaces `remaining` whatever was spent before, and a new period starts
+at the renewal: `last_reset` is set to the current unix timestamp.
 
 A grant with a non empty `programs` list is a call grant. `spend_sol`
 and `spend_token` refuse it (`CallGrantCannotTransfer`), so its agent
@@ -108,11 +110,12 @@ The spend rules live in `Grant::spend` and run in this order:
 1. The grant's generation equals the account's (`GrantDead`).
 2. The current unix timestamp is at or before `expires_at`
    (`GrantExpired`).
-3. The amount is greater than zero (`ZeroAmount`).
-4. The amount is at most `per_call_cap` (`PerCallCapExceeded`).
-5. The recipient list is empty or holds the recipient
+3. The grant refills, as described in [Periodic reset](#periodic-reset).
+4. The amount is greater than zero (`ZeroAmount`).
+5. The amount is at most `per_call_cap` (`PerCallCapExceeded`).
+6. The recipient list is empty or holds the recipient
    (`RecipientNotAllowed`).
-6. The amount is at most `remaining`, which it then lowers
+7. The amount is at most `remaining`, which it then lowers
    (`CapExceeded`).
 
 The error names are those of `CustodyError` in
@@ -154,6 +157,7 @@ agent opened.
 4. The grant's generation equals the account's (`GrantDead`).
 5. The current unix timestamp is at or before `expires_at`
    (`GrantExpired`).
+6. The grant refills, as described in [Periodic reset](#periodic-reset).
 
 Before the call it records a snapshot of:
 
@@ -193,6 +197,32 @@ reverts the whole call.
 
 The target cannot call back into this program: the runtime refuses
 reentry into a program already on the call stack.
+
+## Periodic reset
+
+A grant stores `cap`, the amount `remaining` is set to, `period`, in
+seconds, and `last_reset`, the unix timestamp at which the current
+period started. `issue_grant` and `renew_grant` set `remaining` to
+`cap` and `last_reset` to the current unix timestamp. A period of 0
+means the grant never refills, so `cap` is a lifetime cap until a
+renewal.
+
+`Grant::refill` runs in `Grant::spend` and in `call_with_grant`, after
+the grant is found live and unexpired and before any cap is checked.
+With `now` the current unix timestamp, when `period` is above zero and
+`now - last_reset` is at least `period`:
+
+- `remaining` is set to `cap`;
+- `last_reset` advances by `period * ((now - last_reset) / period)`,
+  the whole periods passed.
+
+So periods stay aligned to the issue or renewal time, and periods that
+pass with no spend are skipped rather than added up: unused cap never
+carries over. Within one period, from `last_reset` to
+`last_reset + period`, the grantee can move at most `cap`. The refill
+is written only when the instruction succeeds, so a refused spend or
+call leaves the grant unchanged. The subtraction, multiplication and
+addition are checked (`Overflow`).
 
 ## Grant vaults
 

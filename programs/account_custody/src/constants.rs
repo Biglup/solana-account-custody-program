@@ -25,6 +25,9 @@ pub const MAX_RECIPIENTS: usize = 8;
 /// Maximum number of programs a grant can allow calls to.
 pub const MAX_PROGRAMS: usize = 4;
 
+/// Shortest period, in seconds, after which a grant's cap can refill.
+pub const MIN_PERIOD: i64 = 60;
+
 /// Programs a grant can never allow calls to.
 ///
 /// They are the system program, SPL Token, Token-2022, the associated token

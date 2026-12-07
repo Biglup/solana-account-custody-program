@@ -30,6 +30,9 @@ const FEE_BASIS_POINTS: u16 = 100;
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
 
+/// Seconds after which the caps of the refilling test grants refill.
+const PERIOD: i64 = 600;
+
 /// An account with funds in its vault and a grant to an agent key.
 struct Granted {
     /// The account and its devices.
@@ -40,12 +43,14 @@ struct Granted {
     grant: Pubkey,
 }
 
-/// Issues grant 0 of `fixture` for `mint` to a new grantee, allowing `recipients`.
+/// Issues grant 0 of `fixture` for `mint` to a new grantee, allowing
+/// `recipients`, with a cap that refills every `period` seconds.
 fn issue_to_grantee(
     svm: &mut LiteSVM,
     fixture: Fixture,
     mint: Option<Pubkey>,
     recipients: Vec<Pubkey>,
+    period: i64,
 ) -> Granted {
     let grantee = funded_keypair(svm);
     let params = IssueGrantParams {
@@ -53,6 +58,7 @@ fn issue_to_grantee(
         mint,
         per_call_cap: PER_CALL_CAP,
         cap: CAP,
+        period,
         expires_at: now(svm) + LIFETIME,
         recipients,
         programs: vec![],
@@ -67,10 +73,16 @@ fn issue_to_grantee(
 
 /// Creates an account holding [`DEPOSIT`] lamports and a SOL grant allowing `recipients`.
 fn sol_grant(svm: &mut LiteSVM, recipients: Vec<Pubkey>) -> Granted {
+    sol_grant_with_period(svm, recipients, 0)
+}
+
+/// Creates an account holding [`DEPOSIT`] lamports and a SOL grant allowing
+/// `recipients`, with a cap that refills every `period` seconds.
+fn sol_grant_with_period(svm: &mut LiteSVM, recipients: Vec<Pubkey>, period: i64) -> Granted {
     let fixture = account_with_two_devices(svm);
     let depositor = funded_keypair(svm);
     transfer_sol(svm, &depositor, &fixture.vault, DEPOSIT);
-    issue_to_grantee(svm, fixture, None, recipients)
+    issue_to_grantee(svm, fixture, None, recipients, period)
 }
 
 /// An account holding tokens and a grant for their mint.
@@ -85,9 +97,19 @@ struct TokenGranted {
 
 /// Creates an account holding [`DEPOSIT`] tokens and a grant for their mint allowing `recipients`.
 fn token_grant(svm: &mut LiteSVM, recipients: Vec<Pubkey>) -> TokenGranted {
+    token_grant_with_period(svm, recipients, 0)
+}
+
+/// Creates an account holding [`DEPOSIT`] tokens and a grant for their mint
+/// allowing `recipients`, with a cap that refills every `period` seconds.
+fn token_grant_with_period(
+    svm: &mut LiteSVM,
+    recipients: Vec<Pubkey>,
+    period: i64,
+) -> TokenGranted {
     let fixture = account_with_two_devices(svm);
     let (mint, vault_ata) = deposit_tokens(svm, &fixture.vault, DEPOSIT);
-    let granted = issue_to_grantee(svm, fixture, Some(mint), recipients);
+    let granted = issue_to_grantee(svm, fixture, Some(mint), recipients, period);
     TokenGranted {
         granted,
         mint,
@@ -120,7 +142,7 @@ fn token_grant_with(
 ) -> TokenGranted {
     let fixture = account_with_two_devices(svm);
     let (mint, vault_ata) = deposit(svm, &fixture.vault);
-    let granted = issue_to_grantee(svm, fixture, Some(mint), vec![]);
+    let granted = issue_to_grantee(svm, fixture, Some(mint), vec![], 0);
     TokenGranted {
         granted,
         mint,
@@ -162,6 +184,13 @@ fn spend_token(
 /// Returns the remaining cap of `grant`.
 fn remaining(svm: &LiteSVM, grant: &Pubkey) -> u64 {
     fetch::<Grant>(svm, grant).remaining
+}
+
+/// Spends the whole cap of a SOL grant to `destination` in three spends.
+fn spend_whole_sol_cap(svm: &mut LiteSVM, granted: &Granted, destination: &Pubkey) {
+    spend_sol(svm, granted, destination, PER_CALL_CAP).expect("first spend failed");
+    spend_sol(svm, granted, destination, PER_CALL_CAP).expect("second spend failed");
+    spend_sol(svm, granted, destination, CAP - 2 * PER_CALL_CAP).expect("last spend failed");
 }
 
 #[test]
@@ -587,7 +616,7 @@ fn rejects_source_of_another_vault() {
     let other = account_with_two_devices(&mut svm);
     let (mint, other_vault_ata) = deposit_tokens(&mut svm, &other.vault, DEPOSIT);
     let fixture = account_with_two_devices(&mut svm);
-    let granted = issue_to_grantee(&mut svm, fixture, Some(mint), vec![]);
+    let granted = issue_to_grantee(&mut svm, fixture, Some(mint), vec![], 0);
     let destination = create_ata(
         &mut svm,
         &granted.fixture.owner,
@@ -843,7 +872,7 @@ fn rejects_sol_spend_leaving_vault_below_rent_exemption() {
     let fixture = account_with_two_devices(&mut svm);
     let depositor = funded_keypair(&mut svm);
     transfer_sol(&mut svm, &depositor, &fixture.vault, PER_CALL_CAP + 1);
-    let granted = issue_to_grantee(&mut svm, fixture, None, vec![]);
+    let granted = issue_to_grantee(&mut svm, fixture, None, vec![], 0);
     let ix = spend_sol_ix(
         &granted.grantee.pubkey(),
         &granted.fixture.address,
@@ -891,4 +920,93 @@ fn rejects_sol_spend_below_rent_exemption_to_new_address() {
     assert_eq!(balance(&svm, &destination), 0);
     assert_eq!(balance(&svm, &granted.fixture.vault), DEPOSIT);
     assert_eq!(remaining(&svm, &granted.grant), CAP);
+}
+
+#[test]
+fn refills_sol_cap_after_period() {
+    let mut svm = setup();
+    let granted = sol_grant_with_period(&mut svm, vec![], PERIOD);
+    let issued_at = now(&svm);
+    let destination = Pubkey::new_unique();
+    spend_whole_sol_cap(&mut svm, &granted, &destination);
+    warp_to(&mut svm, issued_at + PERIOD);
+
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("spend_sol failed");
+
+    let grant: Grant = fetch(&svm, &granted.grant);
+    assert_eq!(grant.remaining, CAP - PER_CALL_CAP);
+    assert_eq!(grant.last_reset, issued_at + PERIOD);
+    assert_eq!(balance(&svm, &destination), CAP + PER_CALL_CAP);
+}
+
+#[test]
+fn rejects_sol_spend_before_period_ends() {
+    let mut svm = setup();
+    let granted = sol_grant_with_period(&mut svm, vec![], PERIOD);
+    let issued_at = now(&svm);
+    let destination = Pubkey::new_unique();
+    spend_whole_sol_cap(&mut svm, &granted, &destination);
+    warp_to(&mut svm, issued_at + PERIOD - 1);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &destination, 1),
+        CustodyError::CapExceeded,
+    );
+    let grant: Grant = fetch(&svm, &granted.grant);
+    assert_eq!((grant.remaining, grant.last_reset), (0, issued_at));
+}
+
+#[test]
+fn refills_once_after_skipped_periods() {
+    let mut svm = setup();
+    let granted = sol_grant_with_period(&mut svm, vec![], PERIOD);
+    let issued_at = now(&svm);
+    let destination = Pubkey::new_unique();
+    spend_whole_sol_cap(&mut svm, &granted, &destination);
+    warp_to(&mut svm, issued_at + 3 * PERIOD + PERIOD / 2);
+
+    spend_sol(&mut svm, &granted, &destination, PER_CALL_CAP).expect("spend_sol failed");
+
+    let grant: Grant = fetch(&svm, &granted.grant);
+    assert_eq!(grant.remaining, CAP - PER_CALL_CAP);
+    assert_eq!(grant.last_reset, issued_at + 3 * PERIOD);
+}
+
+#[test]
+fn grant_without_period_never_refills() {
+    let mut svm = setup();
+    let granted = sol_grant(&mut svm, vec![]);
+    let issued_at = now(&svm);
+    let destination = Pubkey::new_unique();
+    spend_whole_sol_cap(&mut svm, &granted, &destination);
+    warp_to(&mut svm, issued_at + LIFETIME);
+
+    assert_custody_error(
+        spend_sol(&mut svm, &granted, &destination, 1),
+        CustodyError::CapExceeded,
+    );
+    assert_eq!(fetch::<Grant>(&svm, &granted.grant).last_reset, issued_at);
+}
+
+#[test]
+fn refills_token_cap_after_period() {
+    let mut svm = setup();
+    let token = token_grant_with_period(&mut svm, vec![], PERIOD);
+    let issued_at = now(&svm);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("first spend failed");
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("second spend failed");
+    spend_token(&mut svm, &token, &destination, CAP - 2 * PER_CALL_CAP).expect("last spend failed");
+    warp_to(&mut svm, issued_at + PERIOD - 1);
+    assert_custody_error(
+        spend_token(&mut svm, &token, &destination, 1),
+        CustodyError::CapExceeded,
+    );
+    warp_to(&mut svm, issued_at + PERIOD);
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("spend_token failed");
+
+    assert_eq!(token_balance(&svm, &destination), CAP + PER_CALL_CAP);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP - PER_CALL_CAP);
 }

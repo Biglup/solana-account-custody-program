@@ -378,14 +378,14 @@ fn reenter_calls_custody_program_with_user_signature() {
     let mut svm = setup_with_test_dex();
     let trader = create_trader(&mut svm);
     let user = trader.user.pubkey();
-    let inner = create_account_ix(&user, &user, vec![user], 1);
+    let inner = create_account_ix(&user, &user, ed25519_devices(&[user]), 1);
     let ix = reenter_ix(&user, inner);
 
     send(&mut svm, &[ix], &trader.payer, &[&trader.user]).expect("reenter failed");
 
     let account: CustodyAccount = fetch(&svm, &account_pda(&user).0);
     assert_eq!(account.owner, user);
-    assert_eq!(account.devices, vec![user]);
+    assert_eq!(account.devices, ed25519_devices(&[user]));
 }
 
 #[test]

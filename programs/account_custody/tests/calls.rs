@@ -887,6 +887,25 @@ fn rejects_stranger_device_call() {
     assert_unchanged(&svm, &holder, &grant, CAP);
 }
 
+#[test]
+fn rejects_device_call_to_this_program() {
+    let mut svm = setup_with_test_dex();
+    let (holder, grant) = caller(&mut svm, vec![TEST_DEX_ID]);
+    let revoke = revoke_all_grants_ix(&grant.grant_vault, &holder.fixture.address);
+    let ix = device_call_ix(
+        &holder.fixture.owner.pubkey(),
+        &holder.fixture.address,
+        grant.id,
+        revoke,
+    );
+
+    assert_custody_error(
+        send_as_device(&mut svm, &holder, ix),
+        CustodyError::CallToSelf,
+    );
+    assert_unchanged(&svm, &holder, &grant, CAP);
+}
+
 /// Has the grantee of `grant` deposit [`PER_CALL_CAP`] of mint A from its
 /// grant vault into a test exchange position owned by the grant vault, and
 /// returns the position.

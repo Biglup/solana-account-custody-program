@@ -2,12 +2,12 @@
 //!
 //! Each user owns one permanent account: a vault address that anyone can
 //! deposit SOL or tokens of SPL Token or Token-2022 to, controlled by up to
-//! [`MAX_DEVICES`] device keys. Sensitive instructions need a threshold of
-//! distinct devices to sign, while any one device can stop agents and
-//! recover a grant vault's funds. Devices issue and renew
-//! grants that let agent keys move one asset out of the vault within a per
-//! call cap, a remaining cap that can refill every period, an expiry and an
-//! optional recipient list. A token grant that lists programs is a call
+//! [`MAX_DEVICES`] devices, Solana keys or passkeys. Sensitive instructions
+//! need a threshold of distinct devices to approve, while any one device
+//! can stop agents and recover a grant vault's funds. Devices issue and
+//! renew grants that let agent keys move one asset out of the vault within
+//! a per call cap, a remaining cap that can refill every period, an expiry
+//! and an optional recipient list. A token grant that lists programs is a call
 //! grant instead: its agent key calls those programs with the grant's own
 //! grant vault as signer, bounded by the same caps, and devices fund and
 //! sweep that grant vault.
@@ -17,6 +17,7 @@ pub mod call;
 pub mod constants;
 pub mod errors;
 pub mod instructions;
+pub mod passkey;
 pub mod state;
 pub mod vault;
 
@@ -25,6 +26,7 @@ use anchor_lang::prelude::*;
 pub use constants::*;
 pub use errors::*;
 pub use instructions::*;
+pub use passkey::PasskeyApproval;
 pub use state::*;
 
 declare_id!("CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH");
@@ -38,7 +40,7 @@ pub mod account_custody {
     /// `threshold` of them to approve sensitive instructions.
     pub fn create_account(
         ctx: Context<CreateAccount>,
-        devices: Vec<Pubkey>,
+        devices: Vec<Device>,
         threshold: u8,
     ) -> Result<()> {
         instructions::create_account::handle_create_account(ctx, devices, threshold)
@@ -48,16 +50,21 @@ pub mod account_custody {
     /// with `threshold`. Needs the current threshold of devices.
     pub fn set_devices(
         ctx: Context<SetDevices>,
-        devices: Vec<Pubkey>,
+        devices: Vec<Device>,
         threshold: u8,
+        passkeys: Vec<PasskeyApproval>,
     ) -> Result<()> {
-        instructions::set_devices::handle_set_devices(ctx, devices, threshold)
+        instructions::set_devices::handle_set_devices(ctx, devices, threshold, passkeys)
     }
 
     /// Transfers `amount` lamports from the vault to any address. Needs the
     /// threshold of devices.
-    pub fn withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
-        instructions::withdraw_sol::handle_withdraw_sol(ctx, amount)
+    pub fn withdraw_sol(
+        ctx: Context<WithdrawSol>,
+        amount: u64,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::withdraw_sol::handle_withdraw_sol(ctx, amount, passkeys)
     }
 
     /// Transfers `amount` tokens from the vault token account to any token
@@ -65,33 +72,45 @@ pub mod account_custody {
     pub fn withdraw_token<'info>(
         ctx: Context<'info, WithdrawToken<'info>>,
         amount: u64,
+        passkeys: Vec<PasskeyApproval>,
     ) -> Result<()> {
-        instructions::withdraw_token::handle_withdraw_token(ctx, amount)
+        instructions::withdraw_token::handle_withdraw_token(ctx, amount, passkeys)
     }
 
     /// Issues a grant that lets `params.grantee` spend one asset from the
     /// vault. Needs the threshold of devices.
-    pub fn issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
-        instructions::issue_grant::handle_issue_grant(ctx, params)
+    pub fn issue_grant(
+        ctx: Context<IssueGrant>,
+        params: IssueGrantParams,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::issue_grant::handle_issue_grant(ctx, params, passkeys)
     }
 
     /// Renews a live grant of the account, expired or not, with the terms in
     /// `params`, its remaining cap set to `params.cap` and a new period
     /// starting now. Needs the threshold of devices.
-    pub fn renew_grant(ctx: Context<RenewGrant>, params: RenewGrantParams) -> Result<()> {
-        instructions::renew_grant::handle_renew_grant(ctx, params)
+    pub fn renew_grant(
+        ctx: Context<RenewGrant>,
+        params: RenewGrantParams,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::renew_grant::handle_renew_grant(ctx, params, passkeys)
     }
 
     /// Closes a grant of the account, live or dead, and returns its rent to
     /// the vault. Any one device may sign.
-    pub fn close_grant(ctx: Context<CloseGrant>) -> Result<()> {
-        instructions::close_grant::handle_close_grant(ctx)
+    pub fn close_grant(ctx: Context<CloseGrant>, passkeys: Vec<PasskeyApproval>) -> Result<()> {
+        instructions::close_grant::handle_close_grant(ctx, passkeys)
     }
 
     /// Revokes every grant of the account by raising its generation. Any
     /// one device may sign.
-    pub fn revoke_all_grants(ctx: Context<RevokeAllGrants>) -> Result<()> {
-        instructions::revoke_all_grants::handle_revoke_all_grants(ctx)
+    pub fn revoke_all_grants(
+        ctx: Context<RevokeAllGrants>,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::revoke_all_grants::handle_revoke_all_grants(ctx, passkeys)
     }
 
     /// Transfers `amount` lamports from the vault to a system account under a
@@ -120,8 +139,12 @@ pub mod account_custody {
     /// Transfers `amount` tokens of the grant's mint from the vault token
     /// account to the grant vault token account, creating it if missing.
     /// Needs the threshold of devices.
-    pub fn fund_grant<'info>(ctx: Context<'info, FundGrant<'info>>, amount: u64) -> Result<()> {
-        instructions::fund_grant::handle_fund_grant(ctx, amount)
+    pub fn fund_grant<'info>(
+        ctx: Context<'info, FundGrant<'info>>,
+        amount: u64,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::fund_grant::handle_fund_grant(ctx, amount, passkeys)
     }
 
     /// Moves every token of one mint and every lamport of the grant vault of
@@ -130,8 +153,9 @@ pub mod account_custody {
     pub fn sweep_grant_vault<'info>(
         ctx: Context<'info, SweepGrantVault<'info>>,
         grant_id: u64,
+        passkeys: Vec<PasskeyApproval>,
     ) -> Result<()> {
-        instructions::sweep_grant_vault::handle_sweep_grant_vault(ctx, grant_id)
+        instructions::sweep_grant_vault::handle_sweep_grant_vault(ctx, grant_id, passkeys)
     }
 
     /// Calls any program with `data` and the remaining accounts, with the
@@ -141,7 +165,8 @@ pub mod account_custody {
         ctx: Context<'info, DeviceCall<'info>>,
         grant_id: u64,
         data: Vec<u8>,
+        passkeys: Vec<PasskeyApproval>,
     ) -> Result<()> {
-        instructions::device_call::handle_device_call(ctx, grant_id, data)
+        instructions::device_call::handle_device_call(ctx, grant_id, data, passkeys)
     }
 }

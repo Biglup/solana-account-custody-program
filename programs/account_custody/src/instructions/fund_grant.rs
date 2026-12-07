@@ -8,9 +8,10 @@ use anchor_spl::{
 };
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     constants::{ACCOUNT_SEED, GRANT_VAULT_SEED, VAULT_SEED},
     errors::CustodyError,
+    passkey::PasskeyApproval,
     state::{CustodyAccount, Grant},
     vault::{transfer_tokens, vault_seeds},
 };
@@ -20,12 +21,12 @@ use crate::{
 /// For a mint with a transfer hook, the remaining accounts hold the hook
 /// program, its validation account and the extra accounts it lists.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct FundGrant<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
@@ -35,10 +36,9 @@ pub struct FundGrant<'info> {
     pub payer: Signer<'info>,
     /// The account the grant belongs to.
     #[account(
+        mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The account vault, authority of the source token account.
@@ -85,12 +85,32 @@ pub struct FundGrant<'info> {
     pub associated_token_program: Program<'info, AssociatedToken>,
     /// System program, used to create the destination.
     pub system_program: Program<'info, System>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Transfers `amount` tokens from the vault token account to the grant
 /// vault token account.
-pub fn handle_fund_grant<'info>(ctx: Context<'info, FundGrant<'info>>, amount: u64) -> Result<()> {
-    let accounts = &ctx.accounts;
+///
+/// `passkeys` holds the passkey approvals, empty when none.
+pub fn handle_fund_grant<'info>(
+    ctx: Context<'info, FundGrant<'info>>,
+    amount: u64,
+    passkeys: Vec<PasskeyApproval>,
+) -> Result<()> {
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
     let account_key = accounts.account.key();
     transfer_tokens(
         &accounts.token_program,

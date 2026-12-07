@@ -10,7 +10,7 @@
 
 mod common;
 
-use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_DEVICES};
+use account_custody::{CustodyAccount, CustodyError, Device, Grant, IssueGrantParams, MAX_DEVICES};
 use anchor_lang::{
     error::ErrorCode,
     prelude::Pubkey,
@@ -241,7 +241,7 @@ fn attack_account_substitution_fake_account_owned_by_another_program() {
     let attacker = funded_keypair(&mut svm);
     let fake = Pubkey::new_unique();
     let forged = CustodyAccount {
-        devices: vec![attacker.pubkey()],
+        devices: ed25519_devices(&[attacker.pubkey()]),
         ..fetch(&svm, &victim.address)
     };
     forge_account(
@@ -394,7 +394,7 @@ fn attack_pda_spoofing_account_not_derived() {
     let attacker = funded_keypair(&mut svm);
     let fake = Pubkey::new_unique();
     let forged = CustodyAccount {
-        devices: vec![attacker.pubkey()],
+        devices: ed25519_devices(&[attacker.pubkey()]),
         ..fetch(&svm, &victim.address)
     };
     forge_account(
@@ -492,7 +492,7 @@ fn attack_missing_signer_owner_on_create_account() {
     let ix = create_account_ix(
         &victim,
         &attacker.pubkey(),
-        vec![victim, attacker.pubkey()],
+        ed25519_devices(&[victim, attacker.pubkey()]),
         1,
     );
 
@@ -512,7 +512,7 @@ fn attack_missing_signer_device_on_set_devices() {
     let ix = set_devices_ix(
         &victim.owner.pubkey(),
         &victim.address,
-        vec![attacker.pubkey()],
+        ed25519_devices(&[attacker.pubkey()]),
         1,
     );
 
@@ -526,7 +526,9 @@ fn attack_missing_signer_device_on_set_devices() {
         ErrorCode::AccountNotSigner,
     );
     let account: CustodyAccount = fetch(&svm, &victim.address);
-    assert!(!account.is_device(&attacker.pubkey()));
+    assert!(!account
+        .devices
+        .contains(&Device::Ed25519(attacker.pubkey())));
 }
 
 /// Listing a device without its signature cannot withdraw from the vault.
@@ -562,7 +564,12 @@ fn attack_missing_signer_approver_on_withdraw_sol() {
     let mut svm = setup();
     let stolen = funded_keypair(&mut svm);
     let other = Pubkey::new_unique();
-    let address = create_account(&mut svm, &stolen, vec![stolen.pubkey(), other], 2);
+    let address = create_account(
+        &mut svm,
+        &stolen,
+        ed25519_devices(&[stolen.pubkey(), other]),
+        2,
+    );
     let vault = vault_pda(&address).0;
     transfer_sol(&mut svm, &stolen, &vault, DEPOSIT);
     let ix = withdraw_sol_ix(&stolen.pubkey(), &address, &stolen.pubkey(), DEPOSIT);
@@ -1192,7 +1199,7 @@ fn attack_duplicate_devices_signer_fills_every_slot() {
     let ix = set_devices_ix(
         &fixture.owner.pubkey(),
         &fixture.address,
-        vec![fixture.owner.pubkey(); MAX_DEVICES],
+        ed25519_devices(&[fixture.owner.pubkey(); MAX_DEVICES]),
         1,
     );
 
@@ -1203,7 +1210,7 @@ fn attack_duplicate_devices_signer_fills_every_slot() {
     let account: CustodyAccount = fetch(&svm, &fixture.address);
     assert_eq!(
         account.devices,
-        vec![fixture.owner.pubkey(), fixture.second_device.pubkey()]
+        ed25519_devices(&[fixture.owner.pubkey(), fixture.second_device.pubkey()])
     );
 }
 

@@ -57,10 +57,11 @@ fn grant(account: &CustodyAccount, per_call_cap: u64, cap: u64) -> Grant {
 fn account() -> CustodyAccount {
     CustodyAccount {
         owner: Pubkey::new_unique(),
-        devices: vec![Pubkey::new_unique()],
+        devices: ed25519_devices(&[Pubkey::new_unique()]),
         threshold: 1,
         generation: 0,
         next_grant_id: 0,
+        nonce: 0,
         bump: 0,
         vault_bump: 0,
     }

@@ -4,9 +4,10 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     constants::ACCOUNT_SEED,
     errors::CustodyError,
+    passkey::PasskeyApproval,
     state::{CustodyAccount, Grant},
 };
 
@@ -23,7 +24,8 @@ pub struct RenewGrantParams {
     pub period: i64,
     /// Unix timestamp after which the grant can no longer be spent.
     pub expires_at: i64,
-    /// Allowed recipients. Empty allows any recipient.
+    /// Allowed recipients. Empty allows any recipient. Must be empty when
+    /// `programs` is not.
     pub recipients: Vec<Pubkey>,
     /// Programs the grantee may call with the grant vault as signer. Must be
     /// empty for a transfer grant and non empty for a call grant.
@@ -32,22 +34,21 @@ pub struct RenewGrantParams {
 
 /// Accounts of the `renew_grant` instruction.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct RenewGrant<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
     pub third_device: Option<Signer<'info>>,
     /// The account the grant belongs to.
     #[account(
+        mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The grant to renew, live and possibly expired.
@@ -57,6 +58,9 @@ pub struct RenewGrant<'info> {
         constraint = grant.generation == account.generation @ CustodyError::GrantDead
     )]
     pub grant: Account<'info, Grant>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Replaces the grant's caps, period, expiry, recipients and programs, sets
@@ -64,10 +68,27 @@ pub struct RenewGrant<'info> {
 ///
 /// The grant keeps its id, grantee, mint and generation, and stays a
 /// transfer grant or a call grant. The new terms must pass
-/// [`Grant::check_terms`].
-pub fn handle_renew_grant(ctx: Context<RenewGrant>, params: RenewGrantParams) -> Result<()> {
+/// [`Grant::check_terms`]. `passkeys` holds the passkey approvals, empty
+/// when none.
+pub fn handle_renew_grant(
+    ctx: Context<RenewGrant>,
+    params: RenewGrantParams,
+    passkeys: Vec<PasskeyApproval>,
+) -> Result<()> {
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
     let now = Clock::get()?.unix_timestamp;
-    let grant = &mut ctx.accounts.grant;
+    let grant = &mut accounts.grant;
     require!(
         params.programs.is_empty() == grant.programs.is_empty(),
         CustodyError::GrantKindChanged

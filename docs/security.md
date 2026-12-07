@@ -17,8 +17,8 @@ nothing.
 - **Funds.** The SOL in the vault and the tokens in the vault's
   associated token accounts, and what each grant vault holds: its
   lamports, its token accounts and positions it owns in other programs.
-- **Authority.** The `CustodyAccount`: the device list, the threshold
-  and the generation.
+- **Authority.** The `CustodyAccount`: the device list, the threshold,
+  the generation and the passkey nonce.
 - **Grants.** Each `Grant` and its remaining cap.
 - **Availability.** The devices' ability to withdraw and revoke, and
   each grantee's ability to spend within its grant.
@@ -31,6 +31,9 @@ nothing.
   the vault or another grant's grant vault.
 - **A holder of fewer devices than the threshold**, such as a thief of
   one device, trying to act as the account.
+- **A relayer of passkey approvals**, such as a fee payer or anyone who
+  sees a signed transaction, trying to reuse, alter or redirect an
+  approval, or to place it among its own instructions.
 - **An outsider** with no key, or with a key of another account.
 - **A payer** acting in bad faith.
 
@@ -42,9 +45,11 @@ an attacker in this model.
 Attack. List a device, the owner or the grantee in an instruction
 without its signature.
 
-Mitigation. Every authority is a `Signer`. A device must also be in the
-account's device list (`NotDevice`), and a grantee must be the grant's
-`grantee` (`NotGrantee`). A removed device loses its authority at once.
+Mitigation. Every authority is a `Signer`, except a passkey device,
+which approves as described in [Passkey approvals](#passkey-approvals).
+An instruction with no approving device fails (`NotDevice`), and a
+grantee must be the grant's `grantee` (`NotGrantee`). A removed device
+loses its authority at once.
 
 Tests: `attack_missing_signer_owner_on_create_account`,
 `attack_missing_signer_device_on_set_devices`,
@@ -372,7 +377,8 @@ grant vault to another program or allocate it data. Move lamports out of
 a grant vault token account. Make the vault sign a call. Reach another
 grant's grant vault, for example to withdraw a position another grant
 opened. Spend a call grant with `spend_sol` or `spend_token`. Call back
-into the program from the target.
+into the program from the target, or make `device_call` call the
+program itself with the grant vault as signer.
 
 Mitigation. A call is signed only by the grant's own grant vault. The
 vault never signs a call, so its funds and token accounts are out of
@@ -385,7 +391,9 @@ the grant vault and its token accounts must lose no lamports, keep
 their owners and authorities, and lose no tokens other than a net
 outflow of the grant's mint within both caps. `fund_grant` funds only
 call grants (`NotCallGrant`), and a call grant cannot transfer
-(`CallGrantCannotTransfer`). The runtime refuses reentry.
+(`CallGrantCannotTransfer`). The runtime refuses reentry. It allows a
+program to call itself, so `device_call` refuses this program as its
+target (`CallToSelf`), and a grant can never list it.
 
 The most a call grant puts at risk is everything its grant vault
 holds, including positions it owns in other programs. Within that, a
@@ -394,11 +402,11 @@ holds. Lamports and other mints in the checked accounts cannot leave.
 What a grant vault holds was funded by the devices, brought in by
 calls, opened by the devices with `device_call`, or sent by anyone.
 
-A grant lists at most 4 distinct programs, only on a token grant, and
-none of `FORBIDDEN_PROGRAMS`. `fund_grant` moves tokens only from the
-vault's associated token account of the grant's mint. A device sweeps a
-grant vault or calls with it at any time, even after the grant is
-closed.
+A grant lists at most 4 distinct programs, only on a token grant, with
+no recipients, and none of `FORBIDDEN_PROGRAMS`. `fund_grant` moves
+tokens only from the vault's associated token account of the grant's
+mint. A device sweeps a grant vault or calls with it at any time, even
+after the grant is closed.
 
 Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
 `swap_lowers_remaining_by_net_outflow`,
@@ -415,11 +423,13 @@ Tests, in [calls.rs](../programs/account_custody/tests/calls.rs):
 `sweep_returns_both_mints_and_rent_to_vault`,
 `sweeps_lamports_of_grant_vault`,
 `sweeps_grant_vault_after_grant_is_closed`, `device_call_has_no_cap`,
-`device_call_unwinds_position_of_grant`. In
+`device_call_unwinds_position_of_grant`,
+`rejects_device_call_to_this_program`. In
 [grants.rs](../programs/account_custody/tests/grants.rs):
 `rejects_too_many_programs`, `rejects_duplicate_programs`,
 `rejects_programs_on_sol_grant`, `rejects_every_forbidden_program`,
-`accepts_max_programs_and_max_recipients`.
+`accepts_max_programs`, `rejects_recipients_on_call_grant`,
+`rejects_renewal_listing_recipients_on_call_grant`.
 In [attacks.rs](../programs/account_custody/tests/attacks.rs), each
 having the grant vault sign a hostile test exchange instruction:
 `attack_call_take_more_beyond_per_call_cap`,
@@ -470,14 +480,50 @@ Attack. Create an account for an owner that does not sign, or without
 the owner among the devices. Create a second account for the same
 owner. Remove every device, fill the list with one key, or exceed 8
 devices. Set a threshold of 0, above the number of devices, or above
-what one instruction can approve.
+what one instruction can approve, such as 4 with only Ed25519 devices
+or 2 with only passkeys. Set a threshold whose quorum, with the largest
+arguments, needs a transaction larger than the 1232 bytes Solana
+accepts, so that the account is locked.
 
-Mitigation. The owner signs `create_account` and must be a device
-(`OwnerNotDevice`). The account is created with `init`, which fails if
-it exists. Every device list holds 1 to 8 distinct keys (`NoDevices`,
-`TooManyDevices`, `DuplicateDevice`), so an account always keeps at
-least one device. The threshold is 1 to the number of devices and at
-most 3 (`InvalidThreshold`), so the devices can always reach it.
+Mitigation. The owner signs `create_account` and must be an Ed25519
+device (`OwnerNotDevice`). The account is created with `init`, which
+fails if it exists. Every device list holds 1 to 8 distinct devices
+(`NoDevices`, `TooManyDevices`, `DuplicateDevice`), so an account always
+keeps at least one device. The threshold is 1 to the approvals the
+devices can give, one passkey device plus up to 3 Ed25519 devices, and
+at most 3 (`InvalidThreshold`). An instruction carries at most one
+passkey approval (`TooManyPasskeys`). With these bounds and at most 4
+recipients or 4 programs per grant, never both
+(`RecipientsNeedTransferGrant`), the costliest quorum, two Ed25519
+signers, the first paying the fee, and one passkey with browser client
+data, fits every instruction that needs the threshold in one legacy
+transaction. A relayer fee payer, compute budget instructions, a cross
+origin frame, a long origin, authenticator extensions or transfer hook
+accounts can push the largest instructions over 1232 bytes. As a
+version 0 transaction with a lookup table, under the realistic worst
+cases of an Android app origin of 64 characters or a cross origin frame
+with origin and top origin of 64 characters each, with compute budget
+instructions, every instruction fits with either fee payer except:
+
+- `set_devices` of 8 devices with a relayer in both cases, at 1277 and
+  1355 bytes, and with a device paying in the cross origin frame, at
+  1259 bytes;
+- `issue_grant` of 4 recipients or programs with a relayer in both
+  cases, at 1240 and 1318 bytes;
+- `renew_grant` of 4 recipients or programs with a relayer in the cross
+  origin frame, at 1250 bytes.
+
+A client fits these by leaving out the compute budget instructions, 52
+bytes, by having a device pay, 96 bytes, or by a shorter list, 32 bytes
+per recipient or program and 33 or 34 per device; the table in
+[Design](design.md#transaction-size) gives what fits each case. The
+account is not locked: the approval's size depends only on the quorum,
+at most two Ed25519 signers and one passkey, and the devices choose the
+new list. From an account of 8 devices with a threshold of 3, under
+either worst case, `set_devices` lowers the threshold to 1 keeping all
+8 devices when a device pays and the compute budget instructions are
+left out, and shrinks the list to 4 devices even with a relayer and
+compute budget instructions, each within 1232 bytes.
 
 Tests: `rejects_owner_not_among_devices`,
 `rejects_second_account_for_same_owner`, `rejects_empty_devices`,
@@ -488,8 +534,16 @@ Tests: `rejects_owner_not_among_devices`,
 `rejects_threshold_out_of_bounds_on_set_devices` in
 [quorum.rs](../programs/account_custody/tests/quorum.rs);
 `validate_devices_accepts_threshold_bounds`,
-`validate_devices_refuses_threshold_out_of_bounds` in
-[state.rs](../programs/account_custody/src/state.rs).
+`validate_devices_refuses_threshold_out_of_bounds`,
+`validate_devices_refuses_duplicate_passkey` in
+[state.rs](../programs/account_custody/src/state.rs);
+`browser_quorum_fits_legacy_transaction`,
+`worst_case_quorum_runs_in_v0_transaction_with_lookup_table`,
+`quorum_lowers_threshold_or_shrinks_maximal_device_list_in_one_transaction`
+and `refuses_more_approvals_than_allowed` in
+[passkeys.rs](../programs/account_custody/tests/passkeys.rs). The test
+helpers that send legacy and version 0 transactions also assert that
+each fits 1232 bytes.
 
 ## Device quorum
 
@@ -500,14 +554,14 @@ adding a signer that is not a device, by listing another device without
 its signature, or by passing approvals among the remaining accounts.
 
 Mitigation. These instructions count the distinct devices among their
-`device`, `second_device` and `third_device` signers with
-`CustodyAccount::approvals`, and refuse fewer than the threshold
-(`NotEnoughApprovals`). A key counts once whatever the slots it fills,
-a signer that is not a device counts for nothing, and every slot is a
-`Signer`, so a listed device must sign (`AccountNotSigner`). The
-remaining accounts are never counted: they are forwarded to a transfer
-hook or a called program. The `device` signer must itself be a device
-(`NotDevice`).
+`device`, `second_device` and `third_device` signers and their passkey
+approvals with `CustodyAccount::approvals`, and refuse fewer than the
+threshold (`NotEnoughApprovals`) and no approval at all (`NotDevice`).
+A device counts once whatever the slots or approvals it fills, a signer
+that is not a device counts for nothing, and every slot is a `Signer`,
+so a listed device must sign (`AccountNotSigner`). The remaining
+accounts are never counted: they are forwarded to a transfer hook or a
+called program.
 
 Closing a grant, revoking every grant and sweeping a grant vault need
 one device whatever the threshold, so a single device can always stop
@@ -518,8 +572,9 @@ the threshold of devices issues new grants afterwards.
 Tests, in [quorum.rs](../programs/account_custody/tests/quorum.rs):
 `withdraw_sol_needs_two_of_three_devices`, `any_two_devices_approve`,
 `third_device_slot_counts`, `duplicate_signer_counted_once`,
-`non_device_signer_not_counted`,
-`approvals_do_not_replace_device_signer`,
+`non_device_signer_not_counted`, `stranger_in_device_slot_not_counted`,
+`strangers_alone_give_no_approval`,
+`approving_devices_act_without_device_slot`,
 `withdraw_token_needs_threshold`, `set_devices_needs_threshold`,
 `lowered_threshold_lets_one_device_act`, `issue_grant_needs_threshold`,
 `renew_grant_needs_threshold`, `fund_grant_needs_threshold`,
@@ -529,9 +584,145 @@ Tests, in [quorum.rs](../programs/account_custody/tests/quorum.rs):
 `one_device_sweeps_grant_vault_under_threshold`;
 `attack_missing_signer_approver_on_withdraw_sol`; and
 `approvals_count_duplicate_device_once`,
-`approvals_ignore_non_devices`,
-`approvals_reach_threshold_with_distinct_devices` in
+`approvals_ignore_non_devices`, `approvals_count_distinct_devices`,
+`approvals_count_passkeys_with_signers` in
 [state.rs](../programs/account_custody/src/state.rs).
+
+## Passkey approvals
+
+A passkey approval is data in the instruction, not a transaction
+signature, so anyone who handles the transaction can try to reuse or
+alter it. The checks are listed in [Design](design.md#passkeys). Each
+attack, its mitigation and its test, in
+[passkeys.rs](../programs/account_custody/tests/passkeys.rs):
+
+- **Change the action.** Submit an approval signed for one amount with
+  another. The challenge hashes the instruction data, so it no longer
+  matches (`PasskeyChallengeMismatch`). Test: `refuses_wrong_challenge`.
+- **Change the accounts.** Submit an approval signed for one destination
+  with another, or with an account's signer or writable flag changed.
+  The challenge hashes every account key of the instruction with its
+  flags as the instructions sysvar shows them
+  (`PasskeyChallengeMismatch`). Tests: `refuses_changed_accounts`,
+  `refuses_changed_account_flags`.
+- **Use it on another account.** Submit an approval for one account on
+  another account that has the same passkey device. The challenge hashes
+  the account key (`PasskeyChallengeMismatch`). Test:
+  `refuses_approval_for_another_account`.
+- **Use it on another instruction.** Submit an approval signed for one
+  instruction to another with the same accounts and argument layout.
+  The challenge hashes the instruction data, discriminator included
+  (`PasskeyChallengeMismatch`). Test:
+  `refuses_approval_for_another_instruction_of_same_layout`.
+- **Replay it.** Send an approved transaction again, or the approved
+  instruction twice in one transaction. The first raised the account's
+  nonce, which the challenge hashes (`PasskeyChallengeMismatch`). A
+  second instruction in the same transaction needs its own approval at
+  the next nonce. Tests: `refuses_replayed_nonce`,
+  `refuses_same_approval_twice_in_one_transaction`,
+  `two_approved_instructions_use_consecutive_nonces`.
+- **Keep it for later.** Hold an approval whose transaction failed or
+  was never sent, and submit it much later, when the user no longer
+  wants the action. The challenge hashes `valid_until`, which must not
+  have passed (`PasskeyExpired`) and may be at most 600 seconds ahead of
+  the cluster clock (`PasskeyValidityTooLong`), so an approval is usable
+  for at most 600 seconds. Landing any instruction approved by a passkey
+  also raises the nonce and voids every pending approval. Tests:
+  `refuses_expired_approval`, `refuses_approval_valid_for_too_long`,
+  `accepts_approval_at_validity_bounds`.
+- **Leave out the signature check.** Point the approval at an
+  instruction that is not a secp256r1 signature verification, or at
+  none. The program refuses it (`PasskeyPrecompileMissing`). Test:
+  `refuses_missing_precompile`.
+- **Verify another key.** Include a secp256r1 instruction that verifies
+  the message signed by another key. The approval names no key: the
+  approving device is the key the secp256r1 instruction verifies, so a
+  signature by a key outside the device list is refused (`NotDevice`).
+  Test: `refuses_non_device_passkey`.
+- **Verify data the program does not read.** Point the secp256r1
+  instruction's message, key or signature offsets at another
+  instruction. The program reads them only from the secp256r1
+  instruction itself, so it refuses any offset into another instruction
+  and any instruction that verifies more or fewer than one signature
+  (`PasskeyPrecompileInvalid`). An index of `u16::MAX` and the
+  instruction's own index both name the instruction itself, and it may
+  come before or after the approved instruction. Tests:
+  `refuses_message_offsets_into_another_instruction`,
+  `refuses_precompile_verifying_two_signatures`,
+  `accepts_precompile_naming_itself_either_way`,
+  `accepts_precompile_after_instruction`; and
+  `signed_key_and_message_reads_own_data`,
+  `signed_key_and_message_refuses_other_instruction_or_count` in
+  [passkey.rs](../programs/account_custody/src/passkey.rs).
+- **Forge the signature.** The runtime refuses a transaction whose
+  secp256r1 instruction does not verify. Test:
+  `runtime_refuses_forged_signature`.
+- **Skip the user.** Use an assertion made without user presence. The
+  user present flag must be set (`PasskeyUserNotPresent`). Test:
+  `refuses_user_present_flag_unset`.
+- **Alter the authenticator data.** Set the user present flag after
+  signing. The program reads the authenticator data only from the
+  verified message, all but its last 32 bytes, so a changed flag makes
+  the signature fail and the runtime refuses the transaction. Too short
+  authenticator data is refused (`PasskeyUserNotPresent`). Tests:
+  `runtime_refuses_authenticator_data_changed_after_signing`,
+  `refuses_short_authenticator_data`.
+- **Alter the client data.** Submit client data other than the signed
+  one, such as another origin. The last 32 bytes of the verified message
+  must be its SHA-256, and a message shorter than that is refused
+  (`PasskeyMessageMismatch`). Tests:
+  `refuses_client_data_changed_after_signing`,
+  `refuses_message_shorter_than_client_data_hash`.
+- **Reuse another WebAuthn signature.** Submit a registration or any
+  client data that is not an assertion. The `type` must be
+  `webauthn.get` (`PasskeyClientDataInvalid`). Test:
+  `refuses_registration_client_data`.
+- **Confuse the parser.** Repeat a field, escape a quote, add
+  whitespace or cut the value short, so that two readers see different
+  challenges. The reader reads only `type` and `challenge` and refuses
+  each of these forms of them (`PasskeyClientDataInvalid`). The rest of
+  the client data is not checked.
+  Tests: `string_field_reads_type_and_challenge`,
+  `string_field_refuses_ambiguous_json`,
+  `string_field_ignores_escaped_key_in_value` in
+  [passkey.rs](../programs/account_custody/src/passkey.rs).
+- **Use a passkey that is not a device.** A valid approval by a passkey
+  outside the device list, the key its secp256r1 instruction verifies, is
+  refused (`NotDevice`). Test: `refuses_non_device_passkey`.
+- **Count one passkey twice.** List the same approval twice, both
+  pointing at one secp256r1 instruction. An instruction carries at most
+  one passkey approval (`TooManyPasskeys`), and a device counts once
+  whatever it approves. Tests: `refuses_more_approvals_than_allowed`;
+  `approvals_count_passkeys_with_signers` in
+  [state.rs](../programs/account_custody/src/state.rs).
+- **Call through another program.** Wrap the approved instruction in a
+  call from another program, which the instructions sysvar would not
+  show. The program must run at the transaction's top level, with a
+  stack height of `TRANSACTION_LEVEL_STACK_HEIGHT`, and the instruction
+  the sysvar shows as current must be one of this program
+  (`PasskeyNotTopLevel`). The runtime refuses reentry from another
+  program, and `device_call` refuses to call this program
+  (`CallToSelf`). Tests: `refuses_passkey_through_another_program`,
+  `rejects_device_call_to_this_program` in
+  [calls.rs](../programs/account_custody/tests/calls.rs).
+- **Strip or pad the approvals.** Data that does not end with the
+  `passkeys` argument it carries is refused
+  (`PasskeyChallengeMismatch`). Tests:
+  `challenge_hashes_domain_account_nonce_validity_accounts_flags_and_stripped_data`,
+  `challenge_changes_with_nonce_validity_accounts_and_flags`,
+  `challenge_matches_test_vector`,
+  `challenge_refuses_data_without_passkeys_suffix` in
+  [passkey.rs](../programs/account_custody/src/passkey.rs).
+
+Passkeys count toward the threshold with Ed25519 devices, alone or
+together, and any one passkey device can still close grants, revoke
+every grant and sweep a grant vault. Tests:
+`passkey_approves_withdraw_sol`, `passkey_approves_withdraw_token`,
+`passkey_approves_issue_grant`, `passkey_approves_device_call`,
+`passkey_alone_controls_account`, `passkey_and_signer_reach_threshold`,
+`passkey_alone_misses_threshold`,
+`passkey_revokes_all_grants_under_threshold`,
+`signer_approval_leaves_nonce`.
 
 ## Payer
 
@@ -556,6 +747,15 @@ Tests: `creates_account_paid_by_separate_payer`,
   the other devices. With a higher threshold, a stolen device can only
   close grants, revoke every grant and sweep grant vaults back to the
   vault. Protecting device keys is the user's concern.
+- **Passkey origins.** The program does not check the relying party id
+  hash, the origin or the user verified flag. A passkey signs whatever
+  challenge a page of its relying party id asks for, and every
+  subdomain of that id, and every related origin it allows, can ask.
+  All of them and their code are trusted with the passkey's approvals,
+  so a passkey device should use a relying party id dedicated to the
+  wallet. The user present flag shows only that a user touched the
+  authenticator, not that they read the action or proved who they are.
+  Clients should request user verification.
 - **Grantees.** A grantee is trusted up to its grant's bounds, and only
   while the grant is live and unexpired.
 - **Listed programs.** The devices that issue a call grant listing a
@@ -565,8 +765,11 @@ Tests: `creates_account_paid_by_separate_payer`,
   check the price: a listed program is trusted not to trade at a bad
   rate, and within the caps it can return less than a fair amount.
 - **The runtime.** The program relies on the Solana runtime for
-  signatures, account ownership, the clock and the system, SPL Token
-  and Token-2022 programs.
+  signatures, including the secp256r1 signature verification of passkey
+  assertions, the instructions sysvar, the stack height, account
+  ownership, the clock and the system, SPL Token and Token-2022
+  programs. Passkey devices need a cluster where the secp256r1
+  precompile is active.
 - **Mint authorities.** A Token-2022 mint's permanent delegate can move
   the tokens of the vault and of every grant vault, and a mint's freeze
   authority can freeze their token accounts, whatever the grants say.
@@ -595,8 +798,39 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **Losing devices can lock the account.** When fewer devices than the
   threshold remain, nothing can withdraw, change the devices or issue
   grants again. Any remaining device can still revoke and sweep.
-- **At most 3 approvals.** An instruction carries three device slots, so
-  the threshold is at most 3 whatever the number of devices.
+- **At most 3 approvals, one of them a passkey.** An instruction
+  carries three device slots and one passkey approval, so the threshold
+  is at most 3. An account of passkeys only has a threshold of 1, so any
+  one of its passkeys controls it, and a quorum of 2 or 3 needs Ed25519
+  devices beside one passkey.
+- **Passkey approvals are used in order.** Every instruction approved by
+  a passkey raises the nonce, so of two transactions approved at the
+  same nonce only the first lands, and the second must be approved
+  again.
+- **Passkey approvals are large.** Each carries its client data and a
+  secp256r1 instruction with the signature, the key and the signed
+  message, about 480 bytes in all with Chrome's client data. Under
+  browser conditions a legacy transaction leaves 100 bytes for
+  `fund_grant` and 106 for `issue_grant`. Clients should use a version 0
+  transaction with a lookup table. Under the realistic worst cases, an
+  Android app origin or a cross origin frame, with compute budget
+  instructions, it leaves `withdraw_sol`, `withdraw_token`, `fund_grant`
+  and `device_call` at least 119 bytes with either fee payer, at 2 bytes
+  per further account. `set_devices` of 8 devices with a relayer, or in
+  a cross origin frame with any fee payer, `issue_grant` of 4 recipients
+  or programs with a relayer, and `renew_grant` of 4 with a relayer in a
+  cross origin frame do not fit, and a client must leave out the
+  compute budget instructions, have a device pay or send a shorter list;
+  see [Design](design.md#transaction-size).
+- **The fee payer must be funded.** A quorum's fee payer must hold SOL.
+  A device key on a hardware wallet often holds none, and a relayer
+  that pays instead adds 96 bytes to the transaction.
+- **Passkey approvals expire.** An approval is usable for at most 600
+  seconds, measured by the cluster clock, which can lag wall time. A
+  quorum that takes longer to gather must ask the passkey again.
+- **The owner is a Solana key.** The account address derives from an
+  Ed25519 owner key that signs the creation. A user with passkeys only
+  needs such a key once, and the devices can then remove it.
 - **The owner key fixes the address.** It can create only one account,
   even after the devices remove it. Other devices need the owner's public
   key to derive the account address.
@@ -623,6 +857,15 @@ Tests: `creates_account_paid_by_separate_payer`,
   lock a bounded number of accounts. Every account a call forwards is
   listed in the transaction, so aggregator routes through many accounts
   need address lookup tables, and some may not fit.
+- **Relayers order passkey approvals.** A passkey approval binds its
+  instruction, not the rest of the transaction or when it lands.
+  Whoever submits it, such as a relayer that pays the fee, chooses the
+  instructions before and after it and may hold it until its
+  `valid_until`, up to `MAX_APPROVAL_AGE`, 600 seconds. A passkey
+  approved `device_call` that trades can therefore be sandwiched, or
+  sent after the price moved. Users should put slippage or minimum
+  output bounds in the call data, which the challenge covers, so that
+  the call fails at a worse price.
 - **Token-2022 extension state is not checked.** A call can change the
   extension state of a grant vault's Token-2022 account, such as its
   required memo or confidential transfer configuration. The checks do

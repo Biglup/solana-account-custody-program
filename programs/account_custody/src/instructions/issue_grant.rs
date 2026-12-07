@@ -3,9 +3,10 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     constants::{ACCOUNT_SEED, GRANT_SEED},
     errors::CustodyError,
+    passkey::PasskeyApproval,
     state::{CustodyAccount, Grant},
 };
 
@@ -26,7 +27,8 @@ pub struct IssueGrantParams {
     pub period: i64,
     /// Unix timestamp after which the grant can no longer be spent.
     pub expires_at: i64,
-    /// Allowed recipients. Empty allows any recipient.
+    /// Allowed recipients. Empty allows any recipient. Must be empty when
+    /// `programs` is not.
     pub recipients: Vec<Pubkey>,
     /// Programs the grantee may call with the grant vault as signer. Empty
     /// makes a transfer grant, which allows no calls.
@@ -35,12 +37,12 @@ pub struct IssueGrantParams {
 
 /// Accounts of the `issue_grant` instruction.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct IssueGrant<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
@@ -52,9 +54,7 @@ pub struct IssueGrant<'info> {
     #[account(
         mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The new grant, at the account's next grant id.
@@ -68,15 +68,35 @@ pub struct IssueGrant<'info> {
     pub grant: Account<'info, Grant>,
     /// System program, used to create the grant.
     pub system_program: Program<'info, System>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Creates the grant under the current generation with its full cap
 /// remaining and its first period starting now.
 ///
-/// The terms must pass [`Grant::check_terms`].
-pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
+/// The terms must pass [`Grant::check_terms`]. `passkeys` holds the passkey
+/// approvals, empty when none.
+pub fn handle_issue_grant(
+    ctx: Context<IssueGrant>,
+    params: IssueGrantParams,
+    passkeys: Vec<PasskeyApproval>,
+) -> Result<()> {
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
     let now = Clock::get()?.unix_timestamp;
-    let account = &mut ctx.accounts.account;
+    let account = &mut accounts.account;
     let grant = Grant {
         account: account.key(),
         id: account.next_grant_id,
@@ -94,7 +114,7 @@ pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) ->
         bump: ctx.bumps.grant,
     };
     grant.check_terms(now)?;
-    ctx.accounts.grant.set_inner(grant);
+    accounts.grant.set_inner(grant);
     account.next_grant_id = account
         .next_grant_id
         .checked_add(1)

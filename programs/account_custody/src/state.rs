@@ -4,15 +4,26 @@ use anchor_lang::prelude::*;
 
 use crate::{
     constants::{
-        FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PROGRAMS, MAX_RECIPIENTS, MAX_THRESHOLD, MIN_PERIOD,
+        FORBIDDEN_PROGRAMS, MAX_DEVICES, MAX_PASSKEYS, MAX_PROGRAMS, MAX_RECIPIENTS, MAX_SIGNERS,
+        MAX_THRESHOLD, MIN_PERIOD, PASSKEY_KEY_LEN,
     },
     errors::CustodyError,
 };
 
-/// A user's smart account, controlled by its device keys.
+/// A key that approves an account's instructions.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
+pub enum Device {
+    /// A Solana key that approves by signing the transaction.
+    Ed25519(Pubkey),
+    /// A WebAuthn passkey, by its compressed P-256 public key, that approves
+    /// through a secp256r1 signature verification in the transaction.
+    Secp256r1([u8; PASSKEY_KEY_LEN]),
+}
+
+/// A user's smart account, controlled by its devices.
 ///
 /// Its vault PDA holds the funds and is the account's permanent address.
-/// Sensitive instructions need `threshold` distinct devices to sign. Any
+/// Sensitive instructions need `threshold` distinct devices to approve. Any
 /// one device can still close grants, revoke every grant and sweep a grant
 /// vault.
 #[account]
@@ -20,15 +31,18 @@ use crate::{
 pub struct CustodyAccount {
     /// Key that created the account. Part of the seeds, never changes.
     pub owner: Pubkey,
-    /// Device keys that approve the account's instructions.
+    /// Devices that approve the account's instructions.
     #[max_len(MAX_DEVICES)]
-    pub devices: Vec<Pubkey>,
-    /// Number of distinct devices that must sign a sensitive instruction.
+    pub devices: Vec<Device>,
+    /// Number of distinct devices that must approve a sensitive instruction.
     pub threshold: u8,
     /// Grants issued under an older generation are dead.
     pub generation: u64,
     /// Id assigned to the next issued grant.
     pub next_grant_id: u64,
+    /// Number of instructions approved by passkeys so far. Part of every
+    /// passkey challenge, so an approval cannot be replayed.
+    pub nonce: u64,
     /// Bump of the account PDA.
     pub bump: u8,
     /// Bump of the vault PDA.
@@ -36,45 +50,51 @@ pub struct CustodyAccount {
 }
 
 impl CustodyAccount {
-    /// Returns whether `key` is one of the account's devices.
-    pub fn is_device(&self, key: &Pubkey) -> bool {
-        self.devices.contains(key)
-    }
-
-    /// Returns how many distinct devices of the account are among `signers`.
+    /// Returns how many distinct devices of the account are among the
+    /// Ed25519 `signers` and the Secp256r1 `passkeys`.
     ///
     /// A key listed more than once counts once, and a key that is not a
     /// device counts for nothing.
-    pub fn approvals(&self, signers: &[Pubkey]) -> usize {
+    pub fn approvals(&self, signers: &[Pubkey], passkeys: &[[u8; PASSKEY_KEY_LEN]]) -> usize {
         self.devices
             .iter()
-            .filter(|device| signers.contains(device))
+            .filter(|device| match device {
+                Device::Ed25519(key) => signers.contains(key),
+                Device::Secp256r1(key) => passkeys.contains(key),
+            })
             .count()
     }
 
-    /// Returns whether `signers` give at least `threshold` approvals.
-    pub fn is_approved(&self, signers: &[Pubkey]) -> bool {
-        self.approvals(signers) >= usize::from(self.threshold)
-    }
-
-    /// Checks that `devices` holds 1 to [`MAX_DEVICES`] distinct keys and
-    /// that `threshold` is 1 to the number of devices, at most
+    /// Checks that `devices` holds 1 to [`MAX_DEVICES`] distinct devices and
+    /// that `threshold` is 1 to [`max_approvals`] of them, at most
     /// [`MAX_THRESHOLD`].
-    pub fn validate_devices(devices: &[Pubkey], threshold: u8) -> Result<()> {
+    pub fn validate_devices(devices: &[Device], threshold: u8) -> Result<()> {
         require!(!devices.is_empty(), CustodyError::NoDevices);
         require!(devices.len() <= MAX_DEVICES, CustodyError::TooManyDevices);
         require!(is_distinct(devices), CustodyError::DuplicateDevice);
         require!(
-            (1..=MAX_THRESHOLD).contains(&threshold) && usize::from(threshold) <= devices.len(),
+            (1..=MAX_THRESHOLD).contains(&threshold)
+                && usize::from(threshold) <= max_approvals(devices),
             CustodyError::InvalidThreshold
         );
         Ok(())
     }
 }
 
-/// Returns whether no key appears twice in `keys`.
-pub fn is_distinct(keys: &[Pubkey]) -> bool {
-    (1..keys.len()).all(|index| !keys[index..].contains(&keys[index - 1]))
+/// Returns the most approvals `devices` can give one instruction: the
+/// Secp256r1 devices up to [`MAX_PASSKEYS`] plus the Ed25519 devices up to
+/// [`MAX_SIGNERS`].
+pub fn max_approvals(devices: &[Device]) -> usize {
+    let signers = devices
+        .iter()
+        .filter(|device| matches!(device, Device::Ed25519(_)))
+        .count();
+    (devices.len() - signers).min(MAX_PASSKEYS) + signers.min(MAX_SIGNERS)
+}
+
+/// Returns whether no item appears twice in `items`.
+pub fn is_distinct<T: PartialEq>(items: &[T]) -> bool {
+    (1..items.len()).all(|index| !items[index..].contains(&items[index - 1]))
 }
 
 /// Permission for one grantee key to move one asset out of an account vault,
@@ -106,7 +126,8 @@ pub struct Grant {
     pub last_reset: i64,
     /// Unix timestamp after which the grant can no longer be spent.
     pub expires_at: i64,
-    /// Allowed recipients. Empty allows any recipient.
+    /// Allowed recipients. Empty allows any recipient. Always empty for a
+    /// call grant, which cannot transfer.
     #[max_len(MAX_RECIPIENTS)]
     pub recipients: Vec<Pubkey>,
     /// Programs the grantee may call with the grant vault as signer. A non
@@ -126,7 +147,8 @@ impl Grant {
     /// period zero or at least [`MIN_PERIOD`], the expiry in the future and
     /// the recipients at most [`MAX_RECIPIENTS`] distinct keys. The programs
     /// must be at most [`MAX_PROGRAMS`] distinct keys, none of them in
-    /// [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
+    /// [`FORBIDDEN_PROGRAMS`], and only a token grant may list any. A grant
+    /// that lists programs lists no recipients.
     pub fn check_terms(&self, now: i64) -> Result<()> {
         require!(
             self.per_call_cap > 0 && self.per_call_cap <= self.cap,
@@ -153,6 +175,10 @@ impl Grant {
         require!(
             self.programs.is_empty() || self.mint.is_some(),
             CustodyError::CallsNeedTokenGrant
+        );
+        require!(
+            self.programs.is_empty() || self.recipients.is_empty(),
+            CustodyError::RecipientsNeedTransferGrant
         );
         require!(
             self.programs
@@ -254,6 +280,7 @@ mod tests {
             threshold: 1,
             generation,
             next_grant_id: 0,
+            nonce: 0,
             bump: 0,
             vault_bump: 0,
         }
@@ -418,60 +445,132 @@ mod tests {
         }
     }
 
-    /// Returns an account with `devices` devices needing `threshold` of them.
-    fn devices_account(devices: usize, threshold: u8) -> CustodyAccount {
+    /// Returns `count` Ed25519 devices.
+    fn signers(count: usize) -> Vec<Device> {
+        (0..count)
+            .map(|_| Device::Ed25519(Pubkey::new_unique()))
+            .collect()
+    }
+
+    /// Returns `count` distinct Secp256r1 devices.
+    fn passkeys(count: usize) -> Vec<Device> {
+        (0..count)
+            .map(|index| {
+                Device::Secp256r1(
+                    [u8::try_from(index).expect("too many passkeys"); PASSKEY_KEY_LEN],
+                )
+            })
+            .collect()
+    }
+
+    /// Returns an account with `devices` needing `threshold` of them.
+    fn devices_account(devices: Vec<Device>, threshold: u8) -> CustodyAccount {
         CustodyAccount {
-            devices: (0..devices).map(|_| Pubkey::new_unique()).collect(),
+            devices,
             threshold,
             ..account(0)
         }
     }
 
+    /// Returns the key of `device`, an Ed25519 device.
+    fn signer_key(device: &Device) -> Pubkey {
+        match device {
+            Device::Ed25519(key) => *key,
+            Device::Secp256r1(_) => panic!("not an Ed25519 device"),
+        }
+    }
+
+    /// Returns the key of `device`, a Secp256r1 device.
+    fn passkey_key(device: &Device) -> [u8; PASSKEY_KEY_LEN] {
+        match device {
+            Device::Secp256r1(key) => *key,
+            Device::Ed25519(_) => panic!("not a Secp256r1 device"),
+        }
+    }
+
     #[test]
     fn approvals_count_duplicate_device_once() {
-        let account = devices_account(3, 2);
-        let device = account.devices[0];
+        let account = devices_account(signers(3), 2);
+        let device = signer_key(&account.devices[0]);
 
-        assert_eq!(account.approvals(&[device, device]), 1);
-        assert!(!account.is_approved(&[device, device]));
+        assert_eq!(account.approvals(&[device, device], &[]), 1);
     }
 
     #[test]
     fn approvals_ignore_non_devices() {
-        let account = devices_account(3, 2);
-        let signers = [account.devices[0], Pubkey::new_unique()];
+        let account = devices_account(signers(3), 2);
+        let signers = [signer_key(&account.devices[0]), Pubkey::new_unique()];
 
-        assert_eq!(account.approvals(&signers), 1);
-        assert!(!account.is_approved(&signers));
+        assert_eq!(account.approvals(&signers, &[[9; PASSKEY_KEY_LEN]]), 1);
     }
 
     #[test]
-    fn approvals_reach_threshold_with_distinct_devices() {
-        let account = devices_account(3, 2);
-        let signers = [account.devices[2], account.devices[0]];
+    fn approvals_count_distinct_devices() {
+        let account = devices_account(signers(3), 2);
+        let signers = [
+            signer_key(&account.devices[2]),
+            signer_key(&account.devices[0]),
+        ];
 
-        assert_eq!(account.approvals(&signers), 2);
-        assert!(account.is_approved(&signers));
+        assert_eq!(account.approvals(&signers, &[]), 2);
+    }
+
+    #[test]
+    fn approvals_count_passkeys_with_signers() {
+        let account = devices_account([signers(1), passkeys(2)].concat(), 3);
+        let key = passkey_key(&account.devices[1]);
+        let other = passkey_key(&account.devices[2]);
+
+        assert_eq!(
+            account.approvals(&[signer_key(&account.devices[0])], &[key, other, key]),
+            3
+        );
     }
 
     #[test]
     fn validate_devices_accepts_threshold_bounds() {
-        for (devices, threshold) in [(1, 1), (2, 2), (MAX_DEVICES, MAX_THRESHOLD)] {
-            let devices = devices_account(devices, threshold).devices;
-
+        for (devices, threshold) in [
+            (signers(1), 1),
+            (signers(2), 2),
+            (signers(MAX_DEVICES), MAX_THRESHOLD),
+            (passkeys(MAX_DEVICES), 1),
+            ([signers(1), passkeys(2)].concat(), 2),
+            (
+                [signers(MAX_DEVICES - 2), passkeys(2)].concat(),
+                MAX_THRESHOLD,
+            ),
+        ] {
             CustodyAccount::validate_devices(&devices, threshold).expect("validate_devices failed");
         }
     }
 
     #[test]
     fn validate_devices_refuses_threshold_out_of_bounds() {
-        for (devices, threshold) in [(1, 0), (2, 3), (MAX_DEVICES, MAX_THRESHOLD + 1)] {
-            let devices = devices_account(devices, threshold).devices;
-
+        for (devices, threshold) in [
+            (signers(1), 0),
+            (signers(2), 3),
+            (signers(MAX_DEVICES), MAX_THRESHOLD + 1),
+            (passkeys(MAX_DEVICES), 2),
+            ([signers(1), passkeys(2)].concat(), 3),
+            (
+                [signers(MAX_DEVICES - 2), passkeys(2)].concat(),
+                MAX_THRESHOLD + 1,
+            ),
+        ] {
             assert_eq!(
                 CustodyAccount::validate_devices(&devices, threshold),
                 Err(CustodyError::InvalidThreshold.into())
             );
         }
+    }
+
+    #[test]
+    fn validate_devices_refuses_duplicate_passkey() {
+        let devices = [passkeys(1), passkeys(1)].concat();
+
+        assert_eq!(
+            CustodyAccount::validate_devices(&devices, 1),
+            Err(CustodyError::DuplicateDevice.into())
+        );
     }
 }

@@ -10,8 +10,8 @@
 mod common;
 
 use account_custody::{
-    CustodyAccount, CustodyError, Grant, IssueGrantParams, RenewGrantParams, MAX_DEVICES,
-    MAX_THRESHOLD,
+    CustodyAccount, CustodyError, Device, Grant, IssueGrantParams, RenewGrantParams, MAX_DEVICES,
+    MAX_THRESHOLD, PASSKEY_KEY_LEN,
 };
 use anchor_lang::{
     error::ErrorCode,
@@ -45,9 +45,12 @@ struct Quorum {
 }
 
 impl Quorum {
-    /// Returns the keys of the devices.
-    fn keys(&self) -> Vec<Pubkey> {
-        self.devices.iter().map(Keypair::pubkey).collect()
+    /// Returns the devices as Ed25519 devices.
+    fn keys(&self) -> Vec<Device> {
+        self.devices
+            .iter()
+            .map(|device| Device::Ed25519(device.pubkey()))
+            .collect()
     }
 }
 
@@ -59,7 +62,10 @@ fn quorum(svm: &mut LiteSVM, threshold: u8) -> Quorum {
         funded_keypair(svm),
         funded_keypair(svm),
     ];
-    let keys = devices.iter().map(Keypair::pubkey).collect();
+    let keys = devices
+        .iter()
+        .map(|device| Device::Ed25519(device.pubkey()))
+        .collect();
     let address = create_account(svm, &devices[0], keys, threshold);
     let vault = vault_pda(&address).0;
     let depositor = funded_keypair(svm);
@@ -180,7 +186,7 @@ fn any_two_devices_approve() {
 #[test]
 fn third_device_slot_counts() {
     let mut svm = setup();
-    let quorum = quorum(&mut svm, MAX_THRESHOLD);
+    let quorum = quorum(&mut svm, 3);
     let [first, second, third] = &quorum.devices;
     let ix = withdraw_sol_ix(&first.pubkey(), &quorum.address, &first.pubkey(), AMOUNT);
     let two = with_approvals(ix.clone(), &[&second.pubkey()]);
@@ -232,9 +238,9 @@ fn non_device_signer_not_counted() {
 }
 
 #[test]
-fn approvals_do_not_replace_device_signer() {
+fn stranger_in_device_slot_not_counted() {
     let mut svm = setup();
-    let quorum = quorum(&mut svm, 2);
+    let quorum = quorum(&mut svm, 3);
     let stranger = funded_keypair(&mut svm);
     let [_, second, third] = &quorum.devices;
     let ix = withdraw_sol_ix(
@@ -247,9 +253,45 @@ fn approvals_do_not_replace_device_signer() {
 
     assert_custody_error(
         send(&mut svm, &[ix], &stranger, &[second, third]),
+        CustodyError::NotEnoughApprovals,
+    );
+    assert_eq!(balance(&svm, &quorum.vault), DEPOSIT);
+}
+
+#[test]
+fn strangers_alone_give_no_approval() {
+    let mut svm = setup();
+    let quorum = quorum(&mut svm, 1);
+    let stranger = funded_keypair(&mut svm);
+    let other = funded_keypair(&mut svm);
+    let ix = withdraw_sol_ix(
+        &stranger.pubkey(),
+        &quorum.address,
+        &stranger.pubkey(),
+        AMOUNT,
+    );
+    let ix = with_approvals(ix, &[&other.pubkey()]);
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &stranger, &[&other]),
         CustodyError::NotDevice,
     );
     assert_eq!(balance(&svm, &quorum.vault), DEPOSIT);
+}
+
+#[test]
+fn approving_devices_act_without_device_slot() {
+    let mut svm = setup();
+    let quorum = quorum(&mut svm, 2);
+    let payer = funded_keypair(&mut svm);
+    let [_, second, third] = &quorum.devices;
+    let mut ix = withdraw_sol_ix(&second.pubkey(), &quorum.address, &second.pubkey(), AMOUNT);
+    ix.accounts[0] = AccountMeta::new_readonly(account_custody::ID, false);
+    let ix = with_approvals(ix, &[&second.pubkey(), &third.pubkey()]);
+
+    send(&mut svm, &[ix], &payer, &[second, third]).expect("withdraw_sol failed");
+
+    assert_eq!(balance(&svm, &quorum.vault), DEPOSIT - AMOUNT);
 }
 
 #[test]
@@ -282,7 +324,7 @@ fn set_devices_needs_threshold() {
     let mut svm = setup();
     let quorum = quorum(&mut svm, 2);
     let device = quorum.devices[0].pubkey();
-    let ix = set_devices_ix(&device, &quorum.address, vec![device], 1);
+    let ix = set_devices_ix(&device, &quorum.address, ed25519_devices(&[device]), 1);
 
     assert_custody_error(
         send_by_one(&mut svm, &quorum, ix.clone()),
@@ -291,7 +333,7 @@ fn set_devices_needs_threshold() {
     send_by_two(&mut svm, &quorum, ix).expect("set_devices failed");
 
     let account: CustodyAccount = fetch(&svm, &quorum.address);
-    assert_eq!(account.devices, vec![device]);
+    assert_eq!(account.devices, ed25519_devices(&[device]));
     assert_eq!(account.threshold, 1);
 }
 
@@ -304,7 +346,7 @@ fn set_devices_refuses_approval_by_new_device() {
     let ix = set_devices_ix(
         &device.pubkey(),
         &quorum.address,
-        vec![device.pubkey(), newcomer.pubkey()],
+        ed25519_devices(&[device.pubkey(), newcomer.pubkey()]),
         1,
     );
     let ix = with_approvals(ix, &[&newcomer.pubkey()]);
@@ -323,7 +365,12 @@ fn set_devices_refuses_approval_slot_without_signature() {
     let mut svm = setup();
     let quorum = quorum(&mut svm, 2);
     let device = &quorum.devices[0];
-    let mut ix = set_devices_ix(&device.pubkey(), &quorum.address, vec![device.pubkey()], 1);
+    let mut ix = set_devices_ix(
+        &device.pubkey(),
+        &quorum.address,
+        ed25519_devices(&[device.pubkey()]),
+        1,
+    );
     ix.accounts[1] = AccountMeta::new_readonly(quorum.devices[1].pubkey(), false);
 
     assert_anchor_error(
@@ -446,7 +493,7 @@ fn one_device_closes_grant_under_threshold() {
 #[test]
 fn one_device_revokes_all_grants_under_threshold() {
     let mut svm = setup();
-    let quorum = quorum(&mut svm, MAX_THRESHOLD);
+    let quorum = quorum(&mut svm, 3);
     let ix = revoke_all_grants_ix(&quorum.devices[1].pubkey(), &quorum.address);
 
     send(&mut svm, &[ix], &quorum.devices[1], &[]).expect("revoke_all_grants failed");
@@ -478,20 +525,29 @@ fn one_device_sweeps_grant_vault_under_threshold() {
     assert!(svm.get_account(&source).is_none());
 }
 
+/// Returns the owner as an Ed25519 device followed by `signers` more
+/// Ed25519 devices and `passkeys` passkey devices.
+fn mixed_devices(owner: &Pubkey, signers: usize, passkeys: u8) -> Vec<Device> {
+    let mut devices = ed25519_devices(&[*owner]);
+    devices.extend((0..signers).map(|_| Device::Ed25519(Pubkey::new_unique())));
+    devices.extend((0..passkeys).map(|index| Device::Secp256r1([index; PASSKEY_KEY_LEN])));
+    devices
+}
+
 #[test]
 fn rejects_threshold_out_of_bounds_at_creation() {
     let mut svm = setup();
     let owner = funded_keypair(&mut svm);
-    let mut devices = vec![owner.pubkey()];
-    devices.extend((1..MAX_DEVICES).map(|_| Pubkey::new_unique()));
+    let key = owner.pubkey();
 
-    for (count, threshold) in [(1, 0), (2, 3), (MAX_DEVICES, MAX_THRESHOLD + 1)] {
-        let ix = create_account_ix(
-            &owner.pubkey(),
-            &owner.pubkey(),
-            devices[..count].to_vec(),
-            threshold,
-        );
+    for (devices, threshold) in [
+        (mixed_devices(&key, 0, 0), 0),
+        (mixed_devices(&key, 1, 0), 3),
+        (mixed_devices(&key, MAX_DEVICES - 1, 0), MAX_THRESHOLD + 1),
+        (mixed_devices(&key, 2, 2), MAX_THRESHOLD + 1),
+        (mixed_devices(&key, 0, 7), 3),
+    ] {
+        let ix = create_account_ix(&key, &key, devices, threshold);
 
         assert_custody_error(
             send(&mut svm, &[ix], &owner, &[]),
@@ -505,10 +561,15 @@ fn rejects_threshold_out_of_bounds_at_creation() {
 fn accepts_threshold_bounds_at_creation() {
     let mut svm = setup();
 
-    for (count, threshold) in [(1, 1), (3, 3), (MAX_DEVICES, MAX_THRESHOLD)] {
+    for (signers, passkeys, threshold) in [
+        (0, 0, 1),
+        (2, 0, 3),
+        (MAX_DEVICES - 1, 0, 3),
+        (1, 2, MAX_THRESHOLD),
+        (0, 7, 2),
+    ] {
         let owner = funded_keypair(&mut svm);
-        let mut devices = vec![owner.pubkey()];
-        devices.extend((1..count).map(|_| Pubkey::new_unique()));
+        let devices = mixed_devices(&owner.pubkey(), signers, passkeys);
 
         let address = create_account(&mut svm, &owner, devices, threshold);
 
@@ -522,7 +583,7 @@ fn rejects_threshold_out_of_bounds_on_set_devices() {
     let quorum = quorum(&mut svm, 2);
     let device = quorum.devices[0].pubkey();
 
-    for (devices, threshold) in [(quorum.keys(), 0), (vec![device], 2)] {
+    for (devices, threshold) in [(quorum.keys(), 0), (ed25519_devices(&[device]), 2)] {
         let ix = set_devices_ix(&device, &quorum.address, devices, threshold);
 
         assert_custody_error(

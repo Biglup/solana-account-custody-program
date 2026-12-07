@@ -14,33 +14,35 @@ Each user gets one account and one vault. Anyone can deposit SOL or
 tokens of SPL Token or Token-2022 to the vault. The vault address never
 changes while the user adds and removes devices.
 
-An account needs a threshold of its devices, 1 to 3, to sign each
+A device is a Solana key or a passkey (WebAuthn, P-256), so a user can
+control the account from a phone or a browser, with or without a Solana
+key. An account needs a threshold of its devices to approve each
 sensitive instruction: withdrawals, device changes, issuing and renewing
 grants, funding grant vaults and device calls. Any one device can close
 a grant, revoke every grant or sweep a grant vault, so stopping agents
-and recovering funds never waits for a quorum. An agent holds a grant:
-a permission for one grantee key to move one asset, SOL or one token
-mint, out of the vault. A grant is bounded by a per call cap, a remaining cap,
+and recovering funds never waits for a quorum. An agent holds a grant: a
+permission for one grantee key to move one asset, SOL or one token mint,
+out of the vault. A grant is bounded by a per call cap, a remaining cap,
 an expiry and a recipient list. A grant with a period refills its
-remaining cap to its cap once every period, which gives an agent a
-daily or weekly budget. The program checks the grant on every
-spend. The threshold of devices can renew a grant, and any one device
-can close one grant or revoke every grant at once.
+remaining cap to its cap once every period, which gives an agent a daily
+or weekly budget. The program checks the grant on every spend. The
+threshold of devices can renew a grant, and any one device can close one
+grant or revoke every grant at once.
 
 A grant is one of two kinds. A transfer grant lets the agent transfer
 funds from the vault to a recipient. A call grant is a token grant that
-lists up to 4 programs. It cannot transfer. Instead the agent calls one
-of the listed programs with the grant's own grant vault as signer, and
-each call is checked against the same caps. Devices fund a grant vault
-from the vault and sweep it back. An agent can never make the vault
-itself sign a call, so the most a call grant puts at risk is
-everything its grant vault holds, including positions it owns.
+lists up to 4 programs and no recipients. It cannot transfer. Instead
+the agent calls one of the listed programs with the grant's own grant
+vault as signer, and each call is checked against the same caps. Devices
+fund a grant vault from the vault and sweep it back. An agent can never
+make the vault itself sign a call, so the most a call grant puts at risk
+is everything its grant vault holds, including positions it owns.
 
 ## Who can do what
 
-- **Owner key.** Signs the creation and must be a device then. The
-  account address is derived from it. Afterwards it is one device like
-  any other, and the threshold of devices can remove it.
+- **Owner key.** A Solana key. Signs the creation and must be a device
+  then. The account address is derived from it. Afterwards it is one
+  device like any other, and the threshold of devices can remove it.
 - **Threshold of devices.** Withdraws SOL and tokens to any
   destination, replaces the devices and the threshold, issues and renews
   grants, funds grant vaults, and calls any program with a grant vault
@@ -50,8 +52,8 @@ everything its grant vault holds, including positions it owns.
 - **Grantee.** Spends, or calls under a call grant, within its grant's
   bounds while the grant is live and unexpired.
 - **Payer.** Pays the rent of a new account, grant or grant vault token
-  account. It may differ from the owner or the device, and gains no
-  authority.
+  account, and the fees. It may differ from the owner or the device, and
+  gains no authority.
 - **Anyone.** Deposits SOL or tokens to the vault and reads an
   account's state and grants.
 
@@ -59,13 +61,13 @@ everything its grant vault holds, including positions it owns.
 
 An account uses four kinds of program derived address. The
 `CustodyAccount` holds the state: the owner, the devices, the threshold,
-the generation and the next grant id. The vault is a system account with
-no data. It holds the SOL and is the authority of the vault's associated
-token accounts. Each `Grant` holds the terms of one grant. Each grant id
-also has a grant vault, a system account with no data that signs the
-calls of a call grant and owns what they hold. It is derived from the
-account and the grant id, so devices can still reach it after the grant
-is closed.
+the generation, the next grant id and the passkey nonce. The vault is a
+system account with no data. It holds the SOL and is the authority of
+the vault's associated token accounts. Each `Grant` holds the terms of
+one grant. Each grant id also has a grant vault, a system account with
+no data that signs the calls of a call grant and owns what they hold. It
+is derived from the account and the grant id, so devices can still reach
+it after the grant is closed.
 
 | Address | Seeds |
 | --- | --- |
@@ -106,8 +108,8 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 
 | Instruction | Signer | What it does |
 | --- | --- | --- |
-| `create_account` | Owner and payer | Creates the account with 1 to 8 distinct devices, including the owner, and a threshold of 1 to 3, at most the number of devices. |
-| `set_devices` | Threshold of devices | Replaces the device list with 1 to 8 distinct keys and the threshold with 1 to 3, at most the number of devices. |
+| `create_account` | Owner and payer | Creates the account with 1 to 8 distinct devices, including the owner as a Solana key, and a threshold of 1 to the approvals the devices can give. |
+| `set_devices` | Threshold of devices | Replaces the device list with 1 to 8 distinct devices and the threshold with 1 to the approvals the new devices can give. |
 | `withdraw_sol` | Threshold of devices | Transfers lamports from the vault to any address. |
 | `withdraw_token` | Threshold of devices | Transfers tokens from the vault's associated token account to any token account of the same mint. |
 | `issue_grant` | Threshold of devices and payer | Creates a grant at the account's next grant id, under the current generation, with its first period starting now. |
@@ -121,14 +123,46 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 | `sweep_grant_vault` | Any one device | Moves every token of one mint from a grant vault token account to the vault's associated token account, closes it, and moves the grant vault's lamports to the vault. |
 | `device_call` | Threshold of devices | Calls any program with a grant vault as signer and no cap, for example to unwind a position an agent opened. |
 
-An instruction that needs the threshold takes a `device` signer and two
-optional signers, `second_device` and `third_device`. It counts the
-distinct devices among the three: a key passed twice counts once, and a
-signer that is not a device counts for nothing. The `device` signer must
-be a device itself (`NotDevice`), and fewer approvals than the threshold
-fail with `NotEnoughApprovals`. Approvals never come from the remaining
-accounts, which stay free for transfer hook and call accounts, so the
-threshold is at most 3.
+A device approves an instruction in one of two ways. A Solana key
+signs the transaction in one of the instruction's optional signer
+slots: `device`, `second_device` and `third_device` for an instruction
+that needs the threshold, `device` alone for the others. A passkey signs
+a WebAuthn challenge bound to the account, its nonce, the instruction
+and its accounts with their signer and writable flags, carried in the instruction's final `passkeys`
+argument, and a secp256r1 signature verification instruction in the
+same transaction checks the signature. The program counts the distinct
+devices that approve: a device that approves twice counts once, and a
+signer that is not a device counts for nothing. No approval fails with
+`NotDevice`, and fewer than the threshold with `NotEnoughApprovals`.
+Approvals never come from the remaining accounts, which stay free for
+transfer hook and call accounts. An instruction counts at most 3
+Solana key approvals and carries at most 1 passkey approval, since a
+second one would not fit the largest instructions in one transaction.
+The threshold is at most what the devices can give that way, and at
+most 3, so an account of passkeys only has a threshold of 1. A passkey
+approval names a `valid_until` at most 10 minutes ahead and works once:
+landing any instruction approved by a passkey raises the account's
+nonce and voids every other approval made for the old nonce. Each
+instruction that takes approvals also takes the instructions sysvar.
+The challenge format is in [Design](docs/design.md#passkeys).
+
+A passkey approval carries its client data, and the program takes the
+passkey's key and authenticator data from the secp256r1 instruction, so
+it adds about 480 bytes to a transaction. Under browser conditions, with
+the first device signer paying the fee, every instruction fits a legacy
+transaction of 1232 bytes with its largest arguments, with 100 bytes
+left for `fund_grant` and 106 for `issue_grant`. Clients should send
+passkey approvals as version 0 transactions with an address lookup
+table holding the account's static keys. Under realistic worst cases,
+an Android app origin or a cross origin frame with compute budget
+instructions, `withdraw_sol`, `withdraw_token`, `fund_grant` and
+`device_call` fit with either fee payer, while the largest
+`set_devices`, `issue_grant` and `renew_grant` sometimes need the
+compute budget instructions left out, a device as fee payer or a
+shorter list. No combination locks an account: `set_devices` can always
+lower the threshold or shrink the device list in one transaction. The
+fee payer must be a funded key. The measured sizes
+are in [Design](docs/design.md#transaction-size).
 
 Errors are listed in the `CustodyError` enum in
 [errors.rs](programs/account_custody/src/errors.rs).

@@ -70,7 +70,7 @@ fn removed_device_cannot_withdraw() {
     let ix = set_devices_ix(
         &fixture.owner.pubkey(),
         &fixture.address,
-        vec![fixture.owner.pubkey()],
+        ed25519_devices(&[fixture.owner.pubkey()]),
         1,
     );
     send(&mut svm, &[ix], &fixture.owner, &[]).expect("set_devices failed");

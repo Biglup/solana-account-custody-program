@@ -3,10 +3,11 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     call::invoke_as,
     constants::{ACCOUNT_SEED, GRANT_VAULT_SEED},
     errors::CustodyError,
+    passkey::PasskeyApproval,
     state::CustodyAccount,
     vault::grant_vault_seeds,
 };
@@ -16,23 +17,22 @@ use crate::{
 /// The remaining accounts are forwarded in order to the target program,
 /// keeping their signer and writable flags, with the grant vault as signer.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 #[instruction(grant_id: u64)]
 pub struct DeviceCall<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
     pub third_device: Option<Signer<'info>>,
     /// The account the grant vault belongs to.
     #[account(
+        mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The grant vault of grant `grant_id`, signer of the call.
@@ -41,25 +41,47 @@ pub struct DeviceCall<'info> {
         bump
     )]
     pub grant_vault: SystemAccount<'info>,
-    /// CHECK: Any executable program chosen by the device.
-    #[account(executable)]
+    /// CHECK: Any executable program chosen by the device, except this
+    /// program.
+    #[account(
+        executable,
+        constraint = target_program.key() != crate::ID @ CustodyError::CallToSelf
+    )]
     pub target_program: UncheckedAccount<'info>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Calls the target program with `data` and the remaining accounts, signed
 /// by the grant vault of grant `grant_id`. No cap applies.
+///
+/// `passkeys` holds the passkey approvals, empty when none.
 pub fn handle_device_call<'info>(
     ctx: Context<'info, DeviceCall<'info>>,
     grant_id: u64,
     data: Vec<u8>,
+    passkeys: Vec<PasskeyApproval>,
 ) -> Result<()> {
-    let account_key = ctx.accounts.account.key();
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
+    let account_key = accounts.account.key();
     let id = grant_id.to_le_bytes();
     invoke_as(
-        ctx.accounts.target_program.key(),
+        accounts.target_program.key(),
         ctx.remaining_accounts,
         data,
-        ctx.accounts.grant_vault.key(),
+        accounts.grant_vault.key(),
         &grant_vault_seeds(&account_key, &id, &ctx.bumps.grant_vault),
     )
 }

@@ -30,7 +30,8 @@ vault call another program.
   any other, and a device can remove it.
 - **Any device.** Withdraws SOL and tokens to any destination, replaces
   the devices, issues and closes grants, and revokes every grant.
-- **Grantee.** Spends within its grant's bounds while the grant is live.
+- **Grantee.** Spends within its grant's bounds while the grant is live
+  and unexpired.
 - **Payer.** Pays the rent of a new account or grant. It may differ from
   the owner or the device, and gains no authority.
 - **Anyone.** Deposits SOL or SPL tokens to the vault and reads an
@@ -70,8 +71,9 @@ flowchart LR
 
 A grant is live while its generation equals the account's generation.
 `revoke_all_grants` raises the account's generation, so every grant
-issued before it is dead. Closing a grant deletes it and moves its rent
-to the vault. The `CustodyAccount` is never closed.
+issued before it is dead. Expiry is a separate rule: a live grant can
+be spent only at or before its expiry. Closing a grant deletes it and
+moves its rent to the vault. The `CustodyAccount` is never closed.
 
 ## Instructions
 
@@ -92,21 +94,10 @@ Errors are listed in the `CustodyError` enum in
 
 ## Bounds
 
-| Bound | Value |
-| --- | --- |
-| Devices per account | 1 to 8, no duplicates |
-| Recipients per grant | 0 to 8. An empty list allows any recipient |
-| Per call cap and cap at issue | Greater than zero |
-| Expiry at issue | Later than the current unix timestamp |
-| Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |
-| Spend time | At or before the expiry |
-| Asset | `spend_sol` needs a SOL grant, `spend_token` a grant for the same mint |
-
-A spend lowers the remaining cap by the amount. Nothing raises it. For
-`spend_sol` the recipient is the destination address. For `spend_token`
-the recipient is the owner of the destination token account.
-
-Tokens are SPL Token only. Token-2022 mints are rejected.
+Caps, expiry, recipients and the device list are bounded as listed in
+the [overview](docs/overview.md#bounds). Tokens are SPL Token only.
+`withdraw_token` and `spend_token` refuse Token-2022 mints and token
+accounts.
 
 ## Quick start
 
@@ -126,6 +117,14 @@ keypair against the program id in `declare_id!`. The keypair is not
 checked in, so a fresh checkout generates one that does not match.
 
 The program id is `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`.
+
+## Documentation
+
+- [Overview](docs/overview.md): the problem, actors and authority, the
+  grant lifecycle and the bounds.
+- [Design](docs/design.md): accounts, seeds, instructions and their checks.
+- [Security](docs/security.md): the threat model with the tests that
+  cover it, the trust assumptions and the known limitations.
 
 ## License
 

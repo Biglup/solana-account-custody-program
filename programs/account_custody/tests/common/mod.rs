@@ -1,0 +1,203 @@
+//! Shared helpers for the account custody integration tests.
+//!
+//! Tests run the built program in LiteSVM and send real transactions.
+
+#![allow(dead_code, clippy::result_large_err)]
+
+use account_custody::{
+    accounts, instruction, CustodyError, ACCOUNT_SEED, GRANT_SEED, ID as PROGRAM_ID, VAULT_SEED,
+};
+use anchor_lang::{
+    error::ERROR_CODE_OFFSET,
+    prelude::Pubkey,
+    solana_program::instruction::{error::InstructionError, Instruction},
+    system_program, AccountDeserialize, InstructionData, ToAccountMetas,
+};
+use litesvm::{types::TransactionResult, LiteSVM};
+use litesvm_token::{get_spl_account, spl_token::state::Account as TokenAccount};
+use solana_clock::Clock;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use solana_transaction_error::TransactionError;
+
+/// Lamports given to every funded test keypair.
+pub const FUNDED_LAMPORTS: u64 = 10_000_000_000;
+
+/// Path of the program binary produced by `anchor build`.
+const PROGRAM_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../target/deploy/account_custody.so"
+);
+
+/// Returns a LiteSVM instance with the account custody program loaded.
+pub fn setup() -> LiteSVM {
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(PROGRAM_ID, PROGRAM_PATH)
+        .expect("program binary missing, run anchor build first");
+    svm
+}
+
+/// Creates a new keypair holding [`FUNDED_LAMPORTS`].
+pub fn funded_keypair(svm: &mut LiteSVM) -> Keypair {
+    let keypair = Keypair::new();
+    svm.airdrop(&keypair.pubkey(), FUNDED_LAMPORTS)
+        .expect("airdrop failed");
+    keypair
+}
+
+/// Derives the account PDA of `owner`.
+pub fn account_pda(owner: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[ACCOUNT_SEED, owner.as_ref()], &PROGRAM_ID).0
+}
+
+/// Derives the vault PDA of `account`.
+pub fn vault_pda(account: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[VAULT_SEED, account.as_ref()], &PROGRAM_ID).0
+}
+
+/// Derives the PDA of grant `id` of `account`.
+pub fn grant_pda(account: &Pubkey, id: u64) -> Pubkey {
+    Pubkey::find_program_address(
+        &[GRANT_SEED, account.as_ref(), &id.to_le_bytes()],
+        &PROGRAM_ID,
+    )
+    .0
+}
+
+/// Builds an instruction of the program from its accounts and arguments.
+pub fn program_ix(accounts: impl ToAccountMetas, args: impl InstructionData) -> Instruction {
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: accounts.to_account_metas(None),
+        data: args.data(),
+    }
+}
+
+/// Signs `ixs` with `payer` as fee payer plus `signers` and sends them.
+pub fn send(
+    svm: &mut LiteSVM,
+    ixs: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+) -> TransactionResult {
+    let mut all_signers = vec![payer];
+    all_signers.extend_from_slice(signers);
+    let tx = Transaction::new_signed_with_payer(
+        ixs,
+        Some(&payer.pubkey()),
+        &all_signers,
+        svm.latest_blockhash(),
+    );
+    let result = svm.send_transaction(tx);
+    svm.expire_blockhash();
+    result
+}
+
+/// Builds a `create_account` instruction.
+pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -> Instruction {
+    program_ix(
+        accounts::CreateAccount {
+            owner: *owner,
+            payer: *payer,
+            account: account_pda(owner),
+            system_program: system_program::ID,
+        },
+        instruction::CreateAccount { devices },
+    )
+}
+
+/// Creates the account of `owner` with `devices`, paid by `owner`.
+pub fn create_account(svm: &mut LiteSVM, owner: &Keypair, devices: Vec<Pubkey>) -> Pubkey {
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices);
+    send(svm, &[ix], owner, &[]).expect("create_account failed");
+    account_pda(&owner.pubkey())
+}
+
+/// Reads and deserializes a program account.
+pub fn fetch<T: AccountDeserialize>(svm: &LiteSVM, address: &Pubkey) -> T {
+    let account = svm.get_account(address).expect("account not found");
+    T::try_deserialize(&mut account.data.as_slice()).expect("account data is invalid")
+}
+
+/// Returns the lamports held at `address`, zero when it does not exist.
+pub fn balance(svm: &LiteSVM, address: &Pubkey) -> u64 {
+    svm.get_balance(address).unwrap_or(0)
+}
+
+/// Transfers `lamports` from `from` to `to` with a plain system transfer.
+pub fn transfer_sol(svm: &mut LiteSVM, from: &Keypair, to: &Pubkey, lamports: u64) {
+    let ix = solana_system_interface::instruction::transfer(&from.pubkey(), to, lamports);
+    send(svm, &[ix], from, &[]).expect("transfer failed");
+}
+
+/// Creates an SPL Token mint with `authority` as mint authority.
+pub fn create_mint(svm: &mut LiteSVM, payer: &Keypair, authority: &Pubkey, decimals: u8) -> Pubkey {
+    litesvm_token::CreateMint::new(svm, payer)
+        .authority(authority)
+        .decimals(decimals)
+        .send()
+        .expect("create mint failed")
+}
+
+/// Creates the associated token account of `owner` for `mint`.
+pub fn create_ata(svm: &mut LiteSVM, payer: &Keypair, mint: &Pubkey, owner: &Pubkey) -> Pubkey {
+    litesvm_token::CreateAssociatedTokenAccount::new(svm, payer, mint)
+        .owner(owner)
+        .send()
+        .expect("create associated token account failed")
+}
+
+/// Mints `amount` of `mint` into `destination`, signed by the mint `authority`.
+pub fn mint_to(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    mint: &Pubkey,
+    authority: &Keypair,
+    destination: &Pubkey,
+    amount: u64,
+) {
+    litesvm_token::MintTo::new(svm, payer, mint, destination, amount)
+        .owner(authority)
+        .send()
+        .expect("mint to failed");
+}
+
+/// Returns the token amount held by `token_account`.
+pub fn token_balance(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
+    get_spl_account::<TokenAccount>(svm, token_account)
+        .expect("token account not found")
+        .amount
+}
+
+/// Returns the current unix timestamp of the test clock.
+pub fn now(svm: &LiteSVM) -> i64 {
+    svm.get_sysvar::<Clock>().unix_timestamp
+}
+
+/// Sets the test clock to `unix_timestamp`.
+pub fn warp_to(svm: &mut LiteSVM, unix_timestamp: i64) {
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = unix_timestamp;
+    svm.set_sysvar(&clock);
+}
+
+/// Asserts that `result` failed with the program error `expected`.
+pub fn assert_custody_error(result: TransactionResult, expected: CustodyError) {
+    let code = ERROR_CODE_OFFSET + expected as u32;
+    match result {
+        Err(failed) => assert!(
+            matches!(
+                failed.err,
+                TransactionError::InstructionError(_, InstructionError::Custom(actual)) if actual == code
+            ),
+            "expected error {code}, got {:?}: {:#?}",
+            failed.err,
+            failed.meta.logs
+        ),
+        Ok(meta) => panic!(
+            "expected error {code}, transaction succeeded: {:#?}",
+            meta.logs
+        ),
+    }
+}

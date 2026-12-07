@@ -1,0 +1,62 @@
+//! Errors returned by the account custody program.
+
+use anchor_lang::prelude::*;
+
+/// Custom errors of the account custody program.
+#[error_code]
+pub enum CustodyError {
+    /// The signer is not one of the account's devices.
+    #[msg("Signer is not a device of this account")]
+    NotDevice,
+    /// The device list has more entries than allowed.
+    #[msg("Too many devices")]
+    TooManyDevices,
+    /// The device list is empty.
+    #[msg("At least one device is required")]
+    NoDevices,
+    /// The device list contains the same key twice.
+    #[msg("Duplicate device")]
+    DuplicateDevice,
+    /// The owner key is not in the device list.
+    #[msg("Owner must be one of the devices")]
+    OwnerNotDevice,
+    /// The signer is not the grantee of the grant.
+    #[msg("Signer is not the grantee of this grant")]
+    NotGrantee,
+    /// The grant was issued under an older account generation.
+    #[msg("Grant was revoked")]
+    GrantDead,
+    /// The grant expiry has passed.
+    #[msg("Grant has expired")]
+    GrantExpired,
+    /// The grant is for a different asset.
+    #[msg("Grant is for a different asset")]
+    WrongAsset,
+    /// The amount is zero.
+    #[msg("Amount must be greater than zero")]
+    ZeroAmount,
+    /// The amount exceeds the grant per call cap.
+    #[msg("Amount exceeds the per call cap")]
+    PerCallCapExceeded,
+    /// The amount exceeds what is left of the grant cap.
+    #[msg("Amount exceeds the remaining cap")]
+    CapExceeded,
+    /// The destination is not in the grant recipient list.
+    #[msg("Recipient is not allowed by this grant")]
+    RecipientNotAllowed,
+    /// The recipient list has more entries than allowed.
+    #[msg("Too many recipients")]
+    TooManyRecipients,
+    /// A grant cap is zero.
+    #[msg("Caps must be greater than zero")]
+    InvalidCap,
+    /// The grant expiry is not in the future.
+    #[msg("Expiry must be in the future")]
+    InvalidExpiry,
+    /// A token account has a different mint than expected.
+    #[msg("Token account mint does not match")]
+    WrongMint,
+    /// An arithmetic operation overflowed.
+    #[msg("Arithmetic overflow")]
+    Overflow,
+}

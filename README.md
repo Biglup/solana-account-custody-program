@@ -26,8 +26,8 @@ lists up to 4 programs. It cannot transfer. Instead the agent calls one
 of the listed programs with the grant's own grant vault as signer, and
 each call is checked against the same caps. Devices fund a grant vault
 from the vault and sweep it back. An agent can never make the vault
-itself sign a call, so the most a call grant's agent can lose is what
-its grant vault holds.
+itself sign a call, so the most a call grant puts at risk is
+everything its grant vault holds, including positions it owns.
 
 ## Who can do what
 
@@ -40,8 +40,9 @@ its grant vault holds.
   signer.
 - **Grantee.** Spends, or calls under a call grant, within its grant's
   bounds while the grant is live and unexpired.
-- **Payer.** Pays the rent of a new account or grant. It may differ from
-  the owner or the device, and gains no authority.
+- **Payer.** Pays the rent of a new account, grant or grant vault token
+  account. It may differ from the owner or the device, and gains no
+  authority.
 - **Anyone.** Deposits SOL or SPL tokens to the vault and reads an
   account's state and grants.
 
@@ -114,8 +115,8 @@ Errors are listed in the `CustodyError` enum in
 
 ## Bounds
 
-Caps, expiry, recipients, the device list and the token program are
-bounded as listed in the [overview](docs/overview.md#bounds).
+Caps, expiry, recipients, programs, the device list and the token
+program are bounded as listed in the [overview](docs/overview.md#bounds).
 
 ## Quick start
 
@@ -146,6 +147,9 @@ The program id is `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`.
 - [ADR 0001](docs/adr/0001-a-custom-program-rather-than-existing-ones.md):
   why a custom program rather than SPL Token delegates, Squads spending
   limits or Swig.
+- [ADR 0002](docs/adr/0002-contract-calls-through-grant-vaults.md):
+  why contract calls are signed by a grant vault per grant rather than
+  by the vault.
 
 ## License
 

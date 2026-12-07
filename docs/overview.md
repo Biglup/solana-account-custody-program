@@ -31,8 +31,9 @@ The program solves both problems on chain:
 - A **call grant** lets the agent call a few listed programs, such as
   exchanges, instead of transferring. Each call grant has its own
   **grant vault**, funded by devices, which signs the calls. The vault
-  itself never signs a call, so the agent can lose at most what its
-  grant vault holds, and the caps bound each call's net outflow.
+  itself never signs a call, so a call grant puts at risk at most
+  everything its grant vault holds, including positions it owns in other
+  programs, and the caps bound each call's net outflow.
 
 ## Actors and authority
 
@@ -45,7 +46,7 @@ The program solves both problems on chain:
 | Issue a grant, close a grant, revoke every grant | Any device |
 | Fund or sweep a grant vault, call any program with a grant vault as signer | Any device |
 | Spend under a transfer grant, or call under a call grant, within its bounds | The grantee of that grant |
-| Pay the rent of a new account or grant, or a transaction fee | Any payer, which gains no authority |
+| Pay the rent of a new account, grant or grant vault token account, or a transaction fee | Any payer, which gains no authority |
 | Read an account's state and grants | Anyone |
 
 The **owner** is the key the account address is derived from. After
@@ -58,7 +59,16 @@ A grant is a **transfer grant** when its program list is empty and a
 **call grant** otherwise. A transfer grant spends from the vault with
 `spend_sol` or `spend_token` and cannot call. A call grant is always a
 token grant. It calls with `call_with_grant` from its grant vault and
-cannot transfer.
+cannot transfer. Its recipient list does not apply to calls.
+
+To trade SOL, a device issues a call grant for the native mint, wrapped
+SOL. The vault's associated token account for the native mint must
+exist; anyone can create it with the associated token account program.
+A device sends it lamports with `withdraw_sol`, and anyone then calls
+SPL Token `SyncNative`, which needs no signer. `fund_grant` then moves
+the wrapped SOL to the grant vault. Swept wrapped SOL returns to that
+token account. To unwrap it, a device withdraws it with `withdraw_token`
+to a token account the device controls and closes that account.
 
 A **payer** signs only to pay. It may differ from the owner, the device
 or the grantee.
@@ -109,15 +119,17 @@ closes it and issues a new one.
 | Per call cap and cap at issue | Greater than zero. The per call cap must not exceed the cap |
 | Expiry at issue | Later than the current unix timestamp |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |
-| Spend time | At or before the expiry |
+| Spend and call time | At or before the expiry |
 | Asset | `spend_sol` needs a SOL transfer grant, `spend_token` a transfer grant for the same mint |
 | Call outflow | The net outflow of the grant's mint from the grant vault, at most the per call cap and at most the remaining cap. No lamports and no other mint may leave the grant vault |
-| Recipient | For `spend_sol` the destination address, for `spend_token` the owner of the destination token account |
+| Recipient | For `spend_sol` the destination address, for `spend_token` the owner of the destination token account. Not checked on calls |
 | Token program | SPL Token only for `withdraw_token`, `spend_token`, `fund_grant` and `sweep_grant_vault`, which refuse Token-2022 mints and token accounts. A call checks grant vault token accounts of both SPL Token and Token-2022 |
 
 ## Further reading
 
 - [Design](design.md): accounts, seeds, instructions and the mapping
   from the Cardano contract.
+- [ADR 0002](adr/0002-contract-calls-through-grant-vaults.md): why calls
+  are signed by a grant vault per grant.
 - [Security](security.md): the threat model, the trust assumptions and
   the known limitations.

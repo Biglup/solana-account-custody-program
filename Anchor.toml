@@ -10,9 +10,15 @@ account_custody = "CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH"
 test_dex = "67PaARWCRJtovmeGYWf5mNoAxeqCu4TRr9b3h4j1L3Yi"
 test_hook = "FKEh96MigG42LQ3GcWjenF7sWEP8B614TtqtXnkwQeQ8"
 
+[programs.devnet]
+account_custody = "CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH"
+
 [provider]
 cluster = "localnet"
 wallet = "~/.config/solana/id.json"
+
+[hooks]
+pre-deploy = "bash scripts/deploy-check.sh"
 
 [scripts]
 test = "cargo test --workspace"

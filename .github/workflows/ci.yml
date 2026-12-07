@@ -61,7 +61,6 @@ jobs:
           npm ci
           npm run generate
           git status --porcelain src/generated
-          git diff --exit-code src/generated
           test -z "$(git status --porcelain src/generated)"
           npm run lint
           npm run typecheck

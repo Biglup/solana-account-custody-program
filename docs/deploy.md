@@ -42,7 +42,8 @@ be deployed to any cluster.
 
 ```sh
 $ scripts/deploy-check.sh deploy -p test_dex
-deploy-check: refused `anchor deploy -p test_dex`: deploy account_custody alone, with scripts/deploy.sh or anchor deploy -p account_custody
+deploy-check: refused `anchor deploy -p test_dex`: deploy account_custody
+alone, with scripts/deploy.sh or anchor deploy -p account_custody
 ```
 
 [deploy.rs](../programs/account_custody/tests/deploy.rs) tests the
@@ -63,6 +64,11 @@ A deployment uses three keys. Keep each one out of the repository.
 
 `solana-keygen new -o <FILE>` creates a keypair and
 `solana-keygen pubkey <FILE>` prints its public key.
+
+Passkey approvals do not bind the cluster. Deploying to several clusters
+under one program id lets an approval seen on one be replayed on another
+for an account with the same owner key and passkey; see
+[Security](security.md#known-limitations).
 
 The program id in `declare_id!` is
 `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`. Deploying at that

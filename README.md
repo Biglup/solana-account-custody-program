@@ -145,12 +145,13 @@ signs the transaction in one of the instruction's optional signer
 slots: `device`, `second_device` and `third_device` for an instruction
 that needs the threshold, `device` alone for the others. A passkey signs
 a WebAuthn challenge bound to the account, its nonce, the instruction
-and its accounts with their signer and writable flags, carried in the instruction's final `passkeys`
-argument, and a secp256r1 signature verification instruction in the
-same transaction checks the signature. The program counts the distinct
-devices that approve: a device that approves twice counts once, and a
-signer that is not a device counts for nothing. No approval fails with
-`NotDevice`, and fewer than the threshold with `NotEnoughApprovals`.
+and its accounts with their signer and writable flags, carried in the
+instruction's final `passkeys` argument, and a secp256r1 signature
+verification instruction in the same transaction checks the signature.
+The program counts the distinct devices that approve: a device that
+approves twice counts once, and a signer that is not a device counts
+for nothing. No approval fails with `NotDevice`, and fewer than the
+threshold with `NotEnoughApprovals`.
 Approvals never come from the remaining accounts, which stay free for
 transfer hook and call accounts. An instruction counts at most 3
 Solana key approvals and carries at most 1 passkey approval, since a
@@ -163,23 +164,9 @@ nonce and voids every other approval made for the old nonce. Each
 instruction that takes approvals also takes the instructions sysvar.
 The challenge format is in [Design](docs/design.md#passkeys).
 
-A passkey approval carries its client data, and the program takes the
-passkey's key and authenticator data from the secp256r1 instruction, so
-it adds about 480 bytes to a transaction. Under browser conditions, with
-the first device signer paying the fee, every instruction fits a legacy
-transaction of 1232 bytes with its largest arguments, with 97 bytes left
-for `stake_sol`, 100 for `fund_grant` and 106 for `issue_grant`. Clients
-should send passkey approvals as version 0 transactions with an address
-lookup table holding the account's static keys. Under realistic worst
-cases, an Android app origin or a cross origin frame with compute budget
-instructions, `withdraw_sol`, `withdraw_token`, `fund_grant`,
-`device_call` and the staking instructions fit with either fee payer,
-while the largest `set_devices`, `issue_grant` and `renew_grant`
-sometimes need the compute budget instructions left out, a device as fee
-payer or a shorter list. No combination locks an account: `set_devices`
-can always lower the threshold or shrink the device list in one
-transaction. The fee payer must be a funded key. The measured sizes are
-in [Design](docs/design.md#transaction-size).
+Passkey approvals are large, so clients should send them as version 0
+transactions with an address lookup table; the measured sizes are in
+[Design](docs/design.md#transaction-size).
 
 Errors are listed in the `CustodyError` enum in
 [errors.rs](programs/account_custody/src/errors.rs).

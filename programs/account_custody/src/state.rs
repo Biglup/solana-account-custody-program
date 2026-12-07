@@ -78,14 +78,6 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Returns whether the grant can be spent at unix timestamp `now`.
-    ///
-    /// A grant is live while it was issued under the account's current
-    /// generation and `now` is not past its expiry.
-    pub fn is_live(&self, account: &CustodyAccount, now: i64) -> bool {
-        self.generation == account.generation && now <= self.expires_at
-    }
-
     /// Lowers the remaining cap by `amount` sent to `recipient` at unix
     /// timestamp `now`.
     ///
@@ -155,26 +147,6 @@ mod tests {
             recipients: vec![],
             bump: 0,
         }
-    }
-
-    #[test]
-    fn live_before_expiry() {
-        assert!(grant(2).is_live(&account(2), EXPIRES_AT - 1));
-    }
-
-    #[test]
-    fn live_at_expiry() {
-        assert!(grant(2).is_live(&account(2), EXPIRES_AT));
-    }
-
-    #[test]
-    fn dead_after_expiry() {
-        assert!(!grant(2).is_live(&account(2), EXPIRES_AT + 1));
-    }
-
-    #[test]
-    fn dead_on_generation_mismatch() {
-        assert!(!grant(2).is_live(&account(3), EXPIRES_AT - 1));
     }
 
     #[test]

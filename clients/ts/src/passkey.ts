@@ -66,9 +66,13 @@ const MESSAGE_OFFSET = KEY_OFFSET + PASSKEY_KEY_LEN;
 /** Order of the P-256 curve. */
 const CURVE_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 
-/** A WebAuthn assertion of a passkey, as `navigator.credentials.get` returns it. */
+/**
+ * A WebAuthn assertion of a passkey. The authenticator data, client data
+ * JSON and signature come from `navigator.credentials.get`; the public key
+ * does not, it is the one recorded when the passkey was registered.
+ */
 export type PasskeyAssertion = {
-  /** Compressed public key of the passkey, the device key. */
+  /** Compressed public key of the passkey, the device key, from its registration. */
   publicKey: ReadonlyUint8Array;
   /** Authenticator data of the assertion. */
   authenticatorData: ReadonlyUint8Array;
@@ -95,13 +99,18 @@ function toScalarBytes(value: bigint): Uint8Array {
 
 /**
  * Reads the DER integer at `offset` of `der` and returns its value and the
- * offset after it. Throws on anything but a positive integer below the
- * curve order.
+ * offset after it. Throws on anything but a minimally encoded positive
+ * integer below the curve order.
  */
 function readInteger(der: ReadonlyUint8Array, offset: number): [bigint, number] {
   const length = der[offset + 1] ?? 0;
   const end = offset + 2 + length;
   if (der[offset] !== 0x02 || length === 0 || length > SCALAR_LEN + 1 || end > der.length) {
+    throw new Error("Invalid DER signature integer");
+  }
+  const first = der[offset + 2] ?? 0;
+  const second = der[offset + 3] ?? 0;
+  if (first >= 0x80 || (first === 0x00 && length > 1 && second < 0x80)) {
     throw new Error("Invalid DER signature integer");
   }
   const value = der

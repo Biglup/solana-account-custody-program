@@ -156,7 +156,6 @@ export function getAccountFlags(account: Address, transaction: ChallengeTransact
   const marked = isFeePayer || matching.some((meta) => isWritableRole(meta.role));
   const invoked = instructions.some((instruction) => instruction.programAddress === account);
   const loaderPresent =
-    feePayer === UPGRADEABLE_LOADER ||
     instructions.some((instruction) => instruction.programAddress === UPGRADEABLE_LOADER) ||
     metas.some((meta) => meta.address === UPGRADEABLE_LOADER);
   const writable = marked && !RESERVED_ACCOUNTS.has(account) && !(invoked && !loaderPresent);

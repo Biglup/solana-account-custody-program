@@ -21,6 +21,8 @@
  * be given, SPL Token or Token-2022, rather than default to SPL Token, the
  * grant PDA is added next to the PDAs found in the IDL, and each generated
  * file starts with the repository's license header.
+ *
+ * @module
  */
 
 import { readdir, readFile, writeFile } from "node:fs/promises";

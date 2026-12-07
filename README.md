@@ -94,10 +94,8 @@ Errors are listed in the `CustodyError` enum in
 
 ## Bounds
 
-Caps, expiry, recipients and the device list are bounded as listed in
-the [overview](docs/overview.md#bounds). Tokens are SPL Token only.
-`withdraw_token` and `spend_token` refuse Token-2022 mints and token
-accounts.
+Caps, expiry, recipients, the device list and the token program are
+bounded as listed in the [overview](docs/overview.md#bounds).
 
 ## Quick start
 
@@ -125,6 +123,9 @@ The program id is `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`.
 - [Design](docs/design.md): accounts, seeds, instructions and their checks.
 - [Security](docs/security.md): the threat model with the tests that
   cover it, the trust assumptions and the known limitations.
+- [ADR 0001](docs/adr/0001-a-custom-program-rather-than-existing-ones.md):
+  why a custom program rather than SPL Token delegates, Squads spending
+  limits or Swig.
 
 ## License
 

@@ -199,9 +199,9 @@ remaining cap move by the accepted total.
 ## Arithmetic
 
 Attack. Spend `u64::MAX`. Use caps of `u64::MAX` to overdraw the vault
-or its token account, or wrap the remaining cap. Wrap `next_grant_id` to reuse a grant id.
-Wrap `generation` back to a value under which revoked grants were
-issued.
+or its token account, or wrap the remaining cap. Wrap `next_grant_id`
+to reuse a grant id. Wrap `generation` back to a value under which
+revoked grants were issued.
 
 Mitigation. The remaining cap is lowered with checked subtraction
 (`CapExceeded`). `next_grant_id` and `generation` rise with checked
@@ -289,8 +289,8 @@ Tests: `creates_account_paid_by_separate_payer`,
   leave it above 0 but below the rent exempt minimum
   (`InsufficientFundsForRent`). Emptying it to exactly 0 is allowed. A
   transfer that would leave a new destination below the rent exempt
-  minimum, 890,880 lamports for an account with no data, is refused the
-  same way. Grantees and devices must size SOL transfers to fit. Tests:
+  minimum is refused the same way. Grantees and devices must size SOL
+  transfers to fit. Tests:
   `rejects_sol_spend_leaving_vault_below_rent_exemption`,
   `rejects_sol_spend_below_rent_exemption_to_new_address`,
   `withdraws_whole_vault_balance`,

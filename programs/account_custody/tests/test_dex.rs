@@ -45,7 +45,7 @@ struct Trader {
 
 /// Creates a pool and a user holding [`USER_TOKENS`] of each of its mints.
 fn create_trader(svm: &mut LiteSVM) -> Trader {
-    let pool = create_pool(svm);
+    let pool = create_pool(svm, &TOKEN_PROGRAM_ID);
     let user = funded_keypair(svm);
     let payer = funded_keypair(svm);
     let user_a = create_ata(svm, &payer, &pool.mint_a, &user.pubkey());

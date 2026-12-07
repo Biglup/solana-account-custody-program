@@ -203,7 +203,7 @@ proptest! {
         calls in prop::collection::vec((0..=1_200u64, any::<bool>()), 1..8),
     ) {
         let mut svm = setup_with_test_dex();
-        let pool = create_pool(&mut svm);
+        let pool = create_pool(&mut svm, &TOKEN_PROGRAM_ID);
         let fixture = account_with_two_devices(&mut svm);
         let owner = &fixture.owner;
         let vault_a = create_ata(&mut svm, owner, &pool.mint_a, &fixture.vault);
@@ -225,6 +225,7 @@ proptest! {
             &fixture.address,
             0,
             &pool.mint_a,
+            &TOKEN_PROGRAM_ID,
             FUNDS,
         );
         send(&mut svm, &[fund], owner, &[]).expect("fund_grant failed");

@@ -1,7 +1,7 @@
-//! Moves SPL tokens out of an account vault on behalf of a device.
+//! Moves SPL Token or Token-2022 tokens out of an account vault on behalf of a device.
 
 use anchor_lang::prelude::*;
-use anchor_spl::token::{Mint, Token, TokenAccount};
+use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
@@ -11,6 +11,9 @@ use crate::{
 };
 
 /// Accounts of the `withdraw_token` instruction.
+///
+/// For a mint with a transfer hook, the remaining accounts hold the hook
+/// program, its validation account and the extra accounts it lists.
 #[derive(Accounts)]
 pub struct WithdrawToken<'info> {
     /// A device of the account.
@@ -29,33 +32,40 @@ pub struct WithdrawToken<'info> {
     )]
     pub vault: SystemAccount<'info>,
     /// Mint of the withdrawn token.
-    pub mint: Account<'info, Mint>,
+    pub mint: InterfaceAccount<'info, Mint>,
     /// Associated token account of the vault for the mint.
     #[account(
         mut,
         associated_token::mint = mint,
-        associated_token::authority = vault
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
     )]
-    pub source: Account<'info, TokenAccount>,
+    pub source: InterfaceAccount<'info, TokenAccount>,
     /// Any token account of the same mint, chosen by the device.
     #[account(
         mut,
         constraint = destination.mint == mint.key() @ CustodyError::WrongMint
     )]
-    pub destination: Account<'info, TokenAccount>,
-    /// SPL Token program, used for the transfer.
-    pub token_program: Program<'info, Token>,
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    /// SPL Token or Token-2022, the token program of the mint, used for the transfer.
+    pub token_program: Interface<'info, TokenInterface>,
 }
 
 /// Transfers `amount` tokens from the vault token account to the destination.
-pub fn handle_withdraw_token(ctx: Context<WithdrawToken>, amount: u64) -> Result<()> {
-    let account_key = ctx.accounts.account.key();
+pub fn handle_withdraw_token<'info>(
+    ctx: Context<'info, WithdrawToken<'info>>,
+    amount: u64,
+) -> Result<()> {
+    let accounts = &ctx.accounts;
+    let account_key = accounts.account.key();
     transfer_tokens(
-        &ctx.accounts.mint,
-        &ctx.accounts.source,
-        &ctx.accounts.destination,
-        &ctx.accounts.vault,
-        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
+        &accounts.token_program,
+        &accounts.mint,
+        &accounts.source,
+        &accounts.destination,
+        &accounts.vault,
+        &vault_seeds(&account_key, &accounts.account.vault_bump),
+        ctx.remaining_accounts,
         amount,
     )
 }

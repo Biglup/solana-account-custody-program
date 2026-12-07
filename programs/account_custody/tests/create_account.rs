@@ -146,7 +146,13 @@ fn vault_receives_plain_token_deposit() {
     let address = create_account(&mut svm, &owner, vec![owner.pubkey()]);
     let (vault, _) = vault_pda(&address);
     let depositor = funded_keypair(&mut svm);
-    let mint = create_mint(&mut svm, &depositor, &depositor.pubkey(), 6);
+    let mint = create_mint(
+        &mut svm,
+        &depositor,
+        &depositor.pubkey(),
+        6,
+        &TOKEN_PROGRAM_ID,
+    );
     let vault_ata = create_ata(&mut svm, &depositor, &mint, &vault);
 
     mint_to(&mut svm, &depositor, &mint, &depositor, &vault_ata, 500);

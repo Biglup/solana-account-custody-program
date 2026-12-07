@@ -1,13 +1,13 @@
 //! Smart accounts for AI agents.
 //!
 //! Each user owns one permanent account: a vault address that anyone can
-//! deposit SOL or SPL tokens to, controlled by up to [`MAX_DEVICES`] device
-//! keys with full authority. Devices issue grants that let agent keys move
-//! one asset out of the vault within a per call cap, a remaining cap, an
-//! expiry and an optional recipient list. A token grant that lists programs
-//! is a call grant instead: its agent key calls those programs with the
-//! grant's own grant vault as signer, bounded by the same caps, and devices
-//! fund and sweep that grant vault.
+//! deposit SOL or tokens of SPL Token or Token-2022 to, controlled by up to
+//! [`MAX_DEVICES`] device keys with full authority. Devices issue grants
+//! that let agent keys move one asset out of the vault within a per call
+//! cap, a remaining cap, an expiry and an optional recipient list. A token
+//! grant that lists programs is a call grant instead: its agent key calls
+//! those programs with the grant's own grant vault as signer, bounded by
+//! the same caps, and devices fund and sweep that grant vault.
 
 pub mod call;
 pub mod constants;
@@ -47,7 +47,10 @@ pub mod account_custody {
 
     /// Transfers `amount` tokens from the vault token account to any token
     /// account of the same mint. Any device may sign.
-    pub fn withdraw_token(ctx: Context<WithdrawToken>, amount: u64) -> Result<()> {
+    pub fn withdraw_token<'info>(
+        ctx: Context<'info, WithdrawToken<'info>>,
+        amount: u64,
+    ) -> Result<()> {
         instructions::withdraw_token::handle_withdraw_token(ctx, amount)
     }
 
@@ -77,7 +80,7 @@ pub mod account_custody {
 
     /// Transfers `amount` tokens from the vault token account to a token
     /// account of the same mint under a token grant. Only the grantee may sign.
-    pub fn spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
+    pub fn spend_token<'info>(ctx: Context<'info, SpendToken<'info>>, amount: u64) -> Result<()> {
         instructions::spend_token::handle_spend_token(ctx, amount)
     }
 
@@ -95,14 +98,17 @@ pub mod account_custody {
     /// Transfers `amount` tokens of the grant's mint from the vault token
     /// account to the grant vault token account, creating it if missing.
     /// Any device may sign.
-    pub fn fund_grant(ctx: Context<FundGrant>, amount: u64) -> Result<()> {
+    pub fn fund_grant<'info>(ctx: Context<'info, FundGrant<'info>>, amount: u64) -> Result<()> {
         instructions::fund_grant::handle_fund_grant(ctx, amount)
     }
 
     /// Moves every token of one mint and every lamport of the grant vault of
     /// grant `grant_id` to the vault, and closes the grant vault token
     /// account. Any device may sign.
-    pub fn sweep_grant_vault(ctx: Context<SweepGrantVault>, grant_id: u64) -> Result<()> {
+    pub fn sweep_grant_vault<'info>(
+        ctx: Context<'info, SweepGrantVault<'info>>,
+        grant_id: u64,
+    ) -> Result<()> {
         instructions::sweep_grant_vault::handle_sweep_grant_vault(ctx, grant_id)
     }
 

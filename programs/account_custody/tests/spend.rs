@@ -1,16 +1,19 @@
-//! Tests for grantees spending SOL and SPL tokens from an account vault.
+//! Tests for grantees spending SOL, SPL Token and Token-2022 tokens from an
+//! account vault.
 
 #![allow(clippy::result_large_err)]
 
 mod common;
 
 use account_custody::{CustodyError, Grant, IssueGrantParams};
-use anchor_lang::{error::ErrorCode, prelude::Pubkey};
+use anchor_lang::{error::ErrorCode, prelude::Pubkey, solana_program::instruction::Instruction};
 use common::*;
 use litesvm::{types::TransactionResult, LiteSVM};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
+use spl_transfer_hook_interface::error::TransferHookError;
+use test_hook::HookError;
 
 /// Lamports or tokens deposited to the vault before each spend.
 const DEPOSIT: u64 = 1_000_000_000;
@@ -20,6 +23,9 @@ const PER_CALL_CAP: u64 = 100_000_000;
 
 /// Total cap of the test grants.
 const CAP: u64 = 250_000_000;
+
+/// Transfer fee of the transfer fee mints, one percent.
+const FEE_BASIS_POINTS: u16 = 100;
 
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
@@ -106,6 +112,42 @@ fn spend_sol(
     send(svm, &[ix], &granted.grantee, &[])
 }
 
+/// Creates an account whose vault `deposit` fills with tokens of a new
+/// mint, and a grant for that mint allowing any recipient.
+fn token_grant_with(
+    svm: &mut LiteSVM,
+    deposit: impl FnOnce(&mut LiteSVM, &Pubkey) -> (Pubkey, Pubkey),
+) -> TokenGranted {
+    let fixture = account_with_two_devices(svm);
+    let (mint, vault_ata) = deposit(svm, &fixture.vault);
+    let granted = issue_to_grantee(svm, fixture, Some(mint), vec![]);
+    TokenGranted {
+        granted,
+        mint,
+        vault_ata,
+    }
+}
+
+/// Builds a `spend_token` of `amount` to `destination` signed by the
+/// grantee, under the token program of the mint.
+fn token_spend_ix(
+    svm: &LiteSVM,
+    token: &TokenGranted,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    spend_token_ix(
+        &token.granted.grantee.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &token.mint,
+        &token.vault_ata,
+        destination,
+        &token_program_of(svm, &token.mint),
+        amount,
+    )
+}
+
 /// Sends a `spend_token` of `amount` to `destination` signed by the grantee.
 fn spend_token(
     svm: &mut LiteSVM,
@@ -113,15 +155,7 @@ fn spend_token(
     destination: &Pubkey,
     amount: u64,
 ) -> TransactionResult {
-    let ix = spend_token_ix(
-        &token.granted.grantee.pubkey(),
-        &token.granted.fixture.address,
-        &token.granted.grant,
-        &token.mint,
-        &token.vault_ata,
-        destination,
-        amount,
-    );
+    let ix = token_spend_ix(svm, token, destination, amount);
     send(svm, &[ix], &token.granted.grantee, &[])
 }
 
@@ -450,6 +484,7 @@ fn rejects_stranger_spending_tokens() {
         &token.mint,
         &token.vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -509,6 +544,7 @@ fn rejects_sol_grant_spent_as_tokens() {
         &mint,
         &vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -534,6 +570,7 @@ fn rejects_token_grant_for_another_mint() {
         &other_mint,
         &other_vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -564,6 +601,7 @@ fn rejects_source_of_another_vault() {
         &mint,
         &other_vault_ata,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -633,23 +671,168 @@ fn rejects_sol_destination_owned_by_another_program() {
 }
 
 #[test]
-fn rejects_token_2022_mint() {
+fn spends_token_2022() {
     let mut svm = setup();
-    let fixture = account_with_two_devices(&mut svm);
-    let (mint, vault_ata) = deposit_token_2022(&mut svm, &fixture.vault, DEPOSIT);
-    let granted = issue_to_grantee(&mut svm, fixture, Some(mint), vec![]);
-    let destination = create_ata_2022(&mut svm, &granted.grantee, &mint, &granted.grantee.pubkey());
-    let token = TokenGranted {
-        granted,
-        mint,
-        vault_ata,
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_token_2022(svm, vault, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("spend_token failed");
+
+    assert_eq!(
+        token_balance(&svm, &token.vault_ata),
+        DEPOSIT - PER_CALL_CAP
+    );
+    assert_eq!(token_balance(&svm, &destination), PER_CALL_CAP);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP - PER_CALL_CAP);
+}
+
+#[test]
+fn transfer_fee_counts_against_cap_before_fee() {
+    let mut svm = setup();
+    let fee = MintExtension::TransferFee {
+        basis_points: FEE_BASIS_POINTS,
+        maximum_fee: u64::MAX,
     };
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_extension_tokens(svm, vault, fee, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    spend_token(&mut svm, &token, &destination, PER_CALL_CAP).expect("spend_token failed");
+
+    assert_eq!(
+        token_balance(&svm, &token.vault_ata),
+        DEPOSIT - PER_CALL_CAP
+    );
+    assert_eq!(
+        token_balance(&svm, &destination),
+        PER_CALL_CAP - PER_CALL_CAP / 100
+    );
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP - PER_CALL_CAP);
+}
+
+#[test]
+fn spends_through_accepting_transfer_hook() {
+    let mut svm = setup_with_test_hook();
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_hooked_tokens(svm, vault, HookMode::Count, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let ix = token_spend_ix(&svm, &token, &destination, PER_CALL_CAP);
+
+    send(
+        &mut svm,
+        &[with_hook_accounts(ix, &token.mint)],
+        &token.granted.grantee,
+        &[],
+    )
+    .expect("spend_token failed");
+
+    assert_eq!(token_balance(&svm, &destination), PER_CALL_CAP);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP - PER_CALL_CAP);
+    let counter = hook_counter(&svm, &token.mint);
+    assert_eq!(counter.transfers, 1);
+    assert_eq!(counter.amount, PER_CALL_CAP);
+}
+
+#[test]
+fn rejecting_transfer_hook_blocks_spend() {
+    let mut svm = setup_with_test_hook();
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_hooked_tokens(svm, vault, HookMode::Reject, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let ix = token_spend_ix(&svm, &token, &destination, PER_CALL_CAP);
+
+    assert_hook_error(
+        send(
+            &mut svm,
+            &[with_hook_accounts(ix, &token.mint)],
+            &token.granted.grantee,
+            &[],
+        ),
+        HookError::Rejected,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP);
+}
+
+#[test]
+fn rejects_hooked_spend_without_hook_accounts() {
+    let mut svm = setup_with_test_hook();
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_hooked_tokens(svm, vault, HookMode::Count, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+
+    assert_transfer_hook_error(
+        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
+        TransferHookError::IncorrectAccount,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP);
+    assert_eq!(hook_counter(&svm, &token.mint).transfers, 0);
+}
+
+#[test]
+fn rejects_token_2022_mint_under_spl_token_program() {
+    let mut svm = setup();
+    let token = token_grant_with(&mut svm, |svm, vault| {
+        deposit_token_2022(svm, vault, DEPOSIT)
+    });
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let ix = spend_token_ix(
+        &token.granted.grantee.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &token.mint,
+        &token.vault_ata,
+        &destination,
+        &TOKEN_PROGRAM_ID,
+        PER_CALL_CAP,
+    );
 
     assert_anchor_error(
-        spend_token(&mut svm, &token, &destination, PER_CALL_CAP),
-        ErrorCode::AccountOwnedByWrongProgram,
+        send(&mut svm, &[ix], &token.granted.grantee, &[]),
+        ErrorCode::ConstraintAssociatedTokenTokenProgram,
     );
-    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
+    assert_eq!(token_balance(&svm, &destination), 0);
+    assert_eq!(remaining(&svm, &token.granted.grant), CAP);
+}
+
+#[test]
+fn rejects_spl_token_mint_under_token_2022_program() {
+    let mut svm = setup();
+    let token = token_grant(&mut svm, vec![]);
+    let owner = &token.granted.fixture.owner;
+    let destination = create_ata(&mut svm, owner, &token.mint, &Pubkey::new_unique());
+    let ix = spend_token_ix(
+        &token.granted.grantee.pubkey(),
+        &token.granted.fixture.address,
+        &token.granted.grant,
+        &token.mint,
+        &token.vault_ata,
+        &destination,
+        &TOKEN_2022_PROGRAM_ID,
+        PER_CALL_CAP,
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &token.granted.grantee, &[]),
+        ErrorCode::ConstraintAssociatedTokenTokenProgram,
+    );
+    assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
     assert_eq!(token_balance(&svm, &destination), 0);
     assert_eq!(remaining(&svm, &token.granted.grant), CAP);
 }

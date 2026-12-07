@@ -1,9 +1,10 @@
-//! Moves tokens from an account vault to the grant vault of one of its grants.
+//! Moves SPL Token or Token-2022 tokens from an account vault to the grant
+//! vault of one of its grants.
 
 use anchor_lang::prelude::*;
 use anchor_spl::{
     associated_token::AssociatedToken,
-    token::{Mint, Token, TokenAccount},
+    token_interface::{Mint, TokenAccount, TokenInterface},
 };
 
 use crate::{
@@ -14,6 +15,9 @@ use crate::{
 };
 
 /// Accounts of the `fund_grant` instruction.
+///
+/// For a mint with a transfer hook, the remaining accounts hold the hook
+/// program, its validation account and the extra accounts it lists.
 #[derive(Accounts)]
 pub struct FundGrant<'info> {
     /// A device of the account.
@@ -48,24 +52,26 @@ pub struct FundGrant<'info> {
     )]
     pub grant_vault: SystemAccount<'info>,
     /// Mint of the grant.
-    pub mint: Account<'info, Mint>,
+    pub mint: InterfaceAccount<'info, Mint>,
     /// Associated token account of the vault for the mint.
     #[account(
         mut,
         associated_token::mint = mint,
-        associated_token::authority = vault
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
     )]
-    pub source: Account<'info, TokenAccount>,
+    pub source: InterfaceAccount<'info, TokenAccount>,
     /// Associated token account of the grant vault for the mint, created if missing.
     #[account(
         init_if_needed,
         payer = payer,
         associated_token::mint = mint,
-        associated_token::authority = grant_vault
+        associated_token::authority = grant_vault,
+        associated_token::token_program = token_program
     )]
-    pub destination: Account<'info, TokenAccount>,
-    /// SPL Token program, used for the transfer.
-    pub token_program: Program<'info, Token>,
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    /// SPL Token or Token-2022, the token program of the mint, used for the transfer.
+    pub token_program: Interface<'info, TokenInterface>,
     /// Associated token account program, used to create the destination.
     pub associated_token_program: Program<'info, AssociatedToken>,
     /// System program, used to create the destination.
@@ -74,14 +80,17 @@ pub struct FundGrant<'info> {
 
 /// Transfers `amount` tokens from the vault token account to the grant
 /// vault token account.
-pub fn handle_fund_grant(ctx: Context<FundGrant>, amount: u64) -> Result<()> {
-    let account_key = ctx.accounts.account.key();
+pub fn handle_fund_grant<'info>(ctx: Context<'info, FundGrant<'info>>, amount: u64) -> Result<()> {
+    let accounts = &ctx.accounts;
+    let account_key = accounts.account.key();
     transfer_tokens(
-        &ctx.accounts.mint,
-        &ctx.accounts.source,
-        &ctx.accounts.destination,
-        &ctx.accounts.vault,
-        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
+        &accounts.token_program,
+        &accounts.mint,
+        &accounts.source,
+        &accounts.destination,
+        &accounts.vault,
+        &vault_seeds(&account_key, &accounts.account.vault_bump),
+        ctx.remaining_accounts,
         amount,
     )
 }

@@ -40,7 +40,7 @@ The program solves both problems on chain:
 | Action | Who may do it |
 | --- | --- |
 | Create the account | The owner key, which must be one of the initial devices |
-| Deposit SOL or SPL tokens to the vault | Anyone |
+| Deposit SOL or tokens of SPL Token or Token-2022 to the vault | Anyone |
 | Withdraw SOL or tokens to any destination | Any device |
 | Replace the device list | Any device |
 | Issue a grant, close a grant, revoke every grant | Any device |
@@ -123,7 +123,10 @@ closes it and issues a new one.
 | Asset | `spend_sol` needs a SOL transfer grant, `spend_token` a transfer grant for the same mint |
 | Call outflow | The net outflow of the grant's mint from the grant vault, at most the per call cap and at most the remaining cap. No lamports and no other mint may leave the grant vault |
 | Recipient | For `spend_sol` the destination address, for `spend_token` the owner of the destination token account. Not checked on calls |
-| Token program | SPL Token only for `withdraw_token`, `spend_token`, `fund_grant` and `sweep_grant_vault`, which refuse Token-2022 mints and token accounts. A call checks grant vault token accounts of both SPL Token and Token-2022 |
+| Token program | SPL Token or Token-2022, the program of the mint, for `withdraw_token`, `spend_token`, `fund_grant` and `sweep_grant_vault`. A call checks grant vault token accounts of both |
+| Transfer fee | The caps count the amount that leaves the vault or grant vault. The recipient receives that amount less the Token-2022 transfer fee |
+| Transfer hook | The caller passes the hook program, its validation account and its extra accounts as remaining accounts. A hook that fails makes the whole transfer fail |
+| Confidential transfers | Not supported |
 
 ## Further reading
 

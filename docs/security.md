@@ -120,41 +120,87 @@ Tests: `attack_pda_spoofing_vault_not_derived`,
 Attack. Spend from a vault owned token account that is not the
 associated one, from another vault's token account, or pass another
 vault along with its token account. Pay a listed recipient through a
-token account of another mint. Pass a Token-2022 mint and token
-accounts.
+token account of another mint.
 
 Mitigation. The source must be the associated token account of this
-vault for the mint. The destination must have the same mint
-(`WrongMint`). The recipient of a token spend is the owner of the
-destination token account. The mint and token accounts must be owned by
-the SPL Token program, so a Token-2022 mint fails with
-`AccountOwnedByWrongProgram`.
+vault for the mint and token program. The destination must have the
+same mint (`WrongMint`). The recipient of a token spend is the owner of
+the destination token account. A token program other than the one that
+owns the vault token account is refused
+(`ConstraintAssociatedTokenTokenProgram`), so a Token-2022 mint cannot
+be moved under SPL Token, nor the reverse. The token program checks
+that the mint and both token accounts are its own.
 
 Tests: `attack_token_substitution_source_not_vault_ata`,
 `attack_token_substitution_source_and_vault_of_another_account`,
 `attack_token_substitution_destination_of_another_mint_for_listed_recipient`,
 `rejects_source_of_another_vault`, `rejects_token_destination_of_another_mint`,
+`rejects_token_2022_mint_under_spl_token_program`,
+`rejects_spl_token_mint_under_token_2022_program`,
 `rejects_mint_not_matching_vault_token_account`,
 `rejects_destination_of_another_mint`,
-`rejects_another_accounts_vault_token_account`, and
-`rejects_token_2022_mint` in
+and `rejects_another_accounts_vault_token_account` in
 [spend.rs](../programs/account_custody/tests/spend.rs) and
 [withdraw.rs](../programs/account_custody/tests/withdraw.rs).
 
+## Token-2022 extensions
+
+Attack. Use a Token-2022 mint's transfer hook to act with the vault's
+signature, to keep a refused transfer's cap spent, or to skip the hook
+by leaving its accounts out. Spend a transfer fee mint so that more
+leaves the vault than the caps allow.
+
+Mitigation. Token-2022 passes the vault or grant vault to the hook as a
+read only non signer, and every extra account as a non signer, so the
+hook never holds their signature. A validation account that lists the
+vault again as a writable signer does not change this: the hook still
+gets it read only and unsigned, and the runtime refuses its transfer
+out of the vault (`PrivilegeEscalation`). The program adds only the
+accounts the hook's validation account lists. A hook that fails, or a
+missing hook account (`IncorrectAccount` of the transfer hook
+interface), fails the whole instruction, so nothing moves and the
+lowered cap is rolled back. The caps count the amount passed to
+`transfer_checked`, which is what leaves the vault; the fee comes out of
+what the recipient receives. Calls measure the grant vault's net
+outflow, fees included. See [Design](design.md#token-programs).
+
+Tests: `attack_transfer_hook_lists_vault_as_signer`;
+`withdraws_token_2022`, `withdraws_transfer_fee_token_less_fee`,
+`withdraws_through_accepting_transfer_hook`,
+`rejecting_transfer_hook_blocks_withdrawal`,
+`rejects_hooked_withdrawal_without_hook_accounts` in
+[withdraw.rs](../programs/account_custody/tests/withdraw.rs);
+`spends_token_2022`, `transfer_fee_counts_against_cap_before_fee`,
+`spends_through_accepting_transfer_hook`,
+`rejecting_transfer_hook_blocks_spend`,
+`rejects_hooked_spend_without_hook_accounts` in
+[spend.rs](../programs/account_custody/tests/spend.rs);
+`swap_token_2022_lowers_remaining_by_net_outflow`,
+`rejects_token_2022_outflow_over_per_call_cap`,
+`sweep_returns_token_2022_to_vault`,
+`funds_and_sweeps_through_accepting_transfer_hook`,
+`rejecting_transfer_hook_blocks_funding`,
+`sweeps_transfer_fee_grant_vault_after_fees_are_harvested` in
+[calls.rs](../programs/account_custody/tests/calls.rs). The hooks are
+those of the test only `test_hook` program, which counts transfers,
+refuses them, or tries to take lamports from the transfer authority.
+
 ## Program substitution
 
-Attack. Pass a program posing as the system program or the SPL Token
+Attack. Pass a program posing as the system program or a token
 program, so that it is invoked with the vault's or a grant vault's
 signature. Call a program the grant does not list.
 
-Mitigation. The system, SPL Token and associated token account programs
-are `Program<T>` accounts, and Anchor checks their ids. The vault signs
-only a system transfer or an SPL Token `transfer_checked`, and no
-instruction lets a grantee or a device make the vault call another
-program. Calls to other programs are signed only by a grant vault.
-`call_with_grant` calls only an executable program in the grant's
-`programs` (`ProgramNotAllowed`), and `issue_grant` refuses the programs
-in `FORBIDDEN_PROGRAMS`. `device_call` calls any program, at a device's
+Mitigation. The system and associated token account programs are
+`Program<T>` accounts, and the token program is an
+`Interface<TokenInterface>` account that must be SPL Token or
+Token-2022. Anchor checks their ids. The vault signs only a system
+transfer or a token program `transfer_checked`, and no instruction lets
+a grantee or a device make the vault call another program. Calls to
+other programs are signed only by a grant vault. `call_with_grant`
+calls only an executable program in the grant's `programs`
+(`ProgramNotAllowed`), and `issue_grant` refuses the programs in
+`FORBIDDEN_PROGRAMS`. `device_call` calls any program, at a device's
 request.
 
 Tests: `attack_program_substitution_fake_token_program`,
@@ -366,8 +412,15 @@ Tests: `creates_account_paid_by_separate_payer`,
   check the price: a listed program is trusted not to trade at a bad
   rate, and within the caps it can return less than a fair amount.
 - **The runtime.** The program relies on the Solana runtime for
-  signatures, account ownership, the clock and the system and SPL Token
-  programs.
+  signatures, account ownership, the clock and the system, SPL Token
+  and Token-2022 programs.
+- **Mint authorities.** A Token-2022 mint's permanent delegate can move
+  the tokens of the vault and of every grant vault, and a mint's freeze
+  authority can freeze their token accounts, whatever the grants say.
+  A transfer hook can refuse every transfer of its mint, and a transfer
+  fee authority can change both the fee's basis points and its maximum
+  fee, effective two epochs after the change. The program cannot
+  remove these powers. Users should check a mint before holding it.
 
 ## Known limitations
 
@@ -386,8 +439,8 @@ Tests: `creates_account_paid_by_separate_payer`,
   even after a device removes it. Other devices need the owner's public
   key to derive the account address.
 - **Stranded tokens.** The program moves the vault's tokens only from
-  its associated token account of an SPL Token mint. Tokens sent to
-  another token account owned by the vault, or to a Token-2022 account,
+  its associated token account of the mint under the mint's token
+  program. Tokens sent to another token account owned by the vault
   cannot be moved by the program. A grant vault's other token accounts
   and positions can be moved by a device with `device_call`.
 - **Positions are not checked.** A call checks only the grant vault and
@@ -411,6 +464,19 @@ Tests: `creates_account_paid_by_separate_payer`,
   extension state of a grant vault's Token-2022 account, such as its
   required memo or confidential transfer configuration. The checks do
   not read it. It has no effect on the grant's cap.
+- **No confidential transfers.** The program moves only public token
+  balances. Confidential balances of a vault or grant vault token
+  account cannot be moved by the program.
+- **Some Token-2022 extensions block transfers.** A destination token
+  account that requires memos refuses `spend_token` and
+  `withdraw_token`, which send no memo. A paused mint, or a mint whose
+  default account state is frozen, can block the vault's tokens like a
+  freeze authority.
+- **Withheld transfer fees block a sweep.** A grant vault token account
+  of a transfer fee mint holds the fees withheld when it was funded.
+  `sweep_grant_vault` fails with `AccountHasWithheldTransferFees` until
+  anyone harvests them to the mint. Test:
+  `sweeps_transfer_fee_grant_vault_after_fees_are_harvested`.
 - **Native SOL token accounts.** A call that syncs a grant vault's
   native SOL account turns lamports into tokens, which the checks count
   as lamports leaving, so the call is refused.
@@ -431,5 +497,5 @@ Tests: `creates_account_paid_by_separate_payer`,
   `rejects_withdrawal_below_rent_exemption_to_new_address`.
 - **No in-place renewal.** A device closes a grant and issues a new one.
 - **The mint is not checked at issue.** `issue_grant` accepts any key as
-  the mint. A grant for a key that is not an SPL Token mint can never be
-  spent.
+  the mint. A grant for a key that is not a mint of SPL Token or
+  Token-2022 can never be spent.

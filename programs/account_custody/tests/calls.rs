@@ -15,13 +15,19 @@ use anchor_lang::{
     prelude::Pubkey,
     solana_program::instruction::{error::InstructionError, Instruction},
 };
-use anchor_spl::associated_token::get_associated_token_address;
+use anchor_spl::{
+    associated_token::{
+        get_associated_token_address, get_associated_token_address_with_program_id,
+    },
+    token_2022::spl_token_2022::error::TokenError,
+};
 use common::*;
 use litesvm::{types::TransactionResult, LiteSVM};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
 use test_dex::{Position, ID as TEST_DEX_ID, RATE};
+use test_hook::HookError;
 
 /// Tokens of mint A deposited to the account vault.
 const DEPOSIT: u64 = 1_000_000;
@@ -34,6 +40,9 @@ const PER_CALL_CAP: u64 = 1_000;
 
 /// Total cap of the test grants.
 const CAP: u64 = 2_500;
+
+/// Transfer fee of the transfer fee mints, one percent.
+const FEE_BASIS_POINTS: u16 = 100;
 
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
@@ -66,10 +75,10 @@ struct CallGrant {
     grant_vault_b: Pubkey,
 }
 
-/// Creates a pool and an account holding [`DEPOSIT`] of mint A and an empty
-/// token account of mint B.
-fn holder(svm: &mut LiteSVM) -> Holder {
-    let pool = create_pool(svm);
+/// Creates a pool of `token_program` mints and an account holding
+/// [`DEPOSIT`] of mint A and an empty token account of mint B.
+fn holder(svm: &mut LiteSVM, token_program: &Pubkey) -> Holder {
+    let pool = create_pool(svm, token_program);
     let fixture = account_with_two_devices(svm);
     let vault_a = create_ata(svm, &fixture.owner, &pool.mint_a, &fixture.vault);
     let vault_b = create_ata(svm, &fixture.owner, &pool.mint_b, &fixture.vault);
@@ -123,7 +132,11 @@ fn unfunded_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pub
         grantee,
         grant,
         grant_vault,
-        grant_vault_a: get_associated_token_address(&grant_vault, &holder.pool.mint_a),
+        grant_vault_a: get_associated_token_address_with_program_id(
+            &grant_vault,
+            &holder.pool.mint_a,
+            &holder.pool.token_program,
+        ),
         grant_vault_b,
     }
 }
@@ -138,6 +151,7 @@ fn fund_ix(holder: &Holder, grant: &CallGrant, amount: u64) -> Instruction {
         &holder.fixture.address,
         grant.id,
         &holder.pool.mint_a,
+        &holder.pool.token_program,
         amount,
     )
 }
@@ -153,7 +167,7 @@ fn call_grant(svm: &mut LiteSVM, holder: &Holder, id: u64, programs: Vec<Pubkey>
 
 /// Creates a holder and its grant 0 of mint A allowing calls to `programs`.
 fn caller(svm: &mut LiteSVM, programs: Vec<Pubkey>) -> (Holder, CallGrant) {
-    let holder = holder(svm);
+    let holder = holder(svm, &TOKEN_PROGRAM_ID);
     let grant = call_grant(svm, &holder, 0, programs);
     (holder, grant)
 }
@@ -245,7 +259,7 @@ fn funds_grant_vault_again() {
 #[test]
 fn rejects_funding_transfer_grant() {
     let mut svm = setup_with_test_dex();
-    let holder = holder(&mut svm);
+    let holder = holder(&mut svm, &TOKEN_PROGRAM_ID);
     let grant = unfunded_grant(&mut svm, &holder, 0, vec![]);
 
     assert_custody_error(
@@ -259,7 +273,7 @@ fn rejects_funding_transfer_grant() {
 #[test]
 fn funds_grant_vault_paid_by_separate_payer() {
     let mut svm = setup_with_test_dex();
-    let holder = holder(&mut svm);
+    let holder = holder(&mut svm, &TOKEN_PROGRAM_ID);
     let device = &holder.fixture.second_device;
     let payer = funded_keypair(&mut svm);
     let params = call_params(&svm, &holder, &Pubkey::new_unique(), vec![TEST_DEX_ID]);
@@ -271,6 +285,7 @@ fn funds_grant_vault_paid_by_separate_payer() {
         &holder.fixture.address,
         0,
         &holder.pool.mint_a,
+        &TOKEN_PROGRAM_ID,
         FUNDS,
     );
 
@@ -299,6 +314,7 @@ fn rejects_stranger_funding_grant() {
         &holder.fixture.address,
         grant.id,
         &holder.pool.mint_a,
+        &TOKEN_PROGRAM_ID,
         FUNDS,
     );
 
@@ -320,6 +336,7 @@ fn rejects_funding_with_another_mint() {
         &holder.fixture.address,
         grant.id,
         &holder.pool.mint_b,
+        &TOKEN_PROGRAM_ID,
         0,
     );
 
@@ -436,7 +453,7 @@ fn rejects_program_not_in_list() {
 #[test]
 fn transfer_grant_cannot_call() {
     let mut svm = setup_with_test_dex();
-    let holder = holder(&mut svm);
+    let holder = holder(&mut svm, &TOKEN_PROGRAM_ID);
     let grant = unfunded_grant(&mut svm, &holder, 0, vec![]);
 
     assert_custody_error(
@@ -609,6 +626,7 @@ fn call_grant_cannot_spend_tokens() {
         &holder.pool.mint_a,
         &holder.vault_a,
         &destination,
+        &TOKEN_PROGRAM_ID,
         PER_CALL_CAP,
     );
 
@@ -654,6 +672,7 @@ fn rejects_reentry_from_called_program() {
         grant.id,
         &holder.pool.mint_a,
         &grant.grant_vault_a,
+        &TOKEN_PROGRAM_ID,
     );
     let reenter = reenter_ix(&grant.grant_vault, inner);
     let ix = call_with_grant_ix(
@@ -684,7 +703,14 @@ fn sweep_returns_both_mints_and_rent_to_vault() {
         (holder.pool.mint_a, grant.grant_vault_a),
         (holder.pool.mint_b, grant.grant_vault_b),
     ] {
-        let ix = sweep_grant_vault_ix(&owner, &address, grant.id, &mint, &source);
+        let ix = sweep_grant_vault_ix(
+            &owner,
+            &address,
+            grant.id,
+            &mint,
+            &source,
+            &TOKEN_PROGRAM_ID,
+        );
         send_as_device(&mut svm, &holder, ix).expect("sweep_grant_vault failed");
     }
 
@@ -709,6 +735,7 @@ fn sweeps_lamports_of_grant_vault() {
         grant.id,
         &holder.pool.mint_a,
         &grant.grant_vault_a,
+        &TOKEN_PROGRAM_ID,
     );
 
     send_as_device(&mut svm, &holder, ix).expect("sweep_grant_vault failed");
@@ -734,6 +761,7 @@ fn sweeps_grant_vault_after_grant_is_closed() {
         grant.id,
         &holder.pool.mint_a,
         &grant.grant_vault_a,
+        &TOKEN_PROGRAM_ID,
     );
 
     send_as_device(&mut svm, &holder, ix).expect("sweep_grant_vault failed");
@@ -753,6 +781,7 @@ fn rejects_stranger_sweeping() {
         grant.id,
         &holder.pool.mint_a,
         &grant.grant_vault_a,
+        &TOKEN_PROGRAM_ID,
     );
 
     assert_custody_error(
@@ -838,6 +867,7 @@ fn device_call_unwinds_position_of_grant() {
         grant.id,
         &holder.pool.mint_a,
         &grant.grant_vault_a,
+        &TOKEN_PROGRAM_ID,
     );
 
     send(&mut svm, &[unwind, sweep], &holder.fixture.owner, &[]).expect("unwind failed");
@@ -906,4 +936,206 @@ fn attack_cross_grant_position_withdrawal() {
     assert_eq!(token_balance(&svm, &holder.pool.pool_a), PER_CALL_CAP);
     assert_eq!(token_balance(&svm, &loot), 0);
     assert_eq!(remaining(&svm, &attacker.grant), CAP);
+}
+
+#[test]
+fn swap_token_2022_lowers_remaining_by_net_outflow() {
+    let mut svm = setup_with_test_dex();
+    let holder = holder(&mut svm, &TOKEN_2022_PROGRAM_ID);
+    let grant = call_grant(&mut svm, &holder, 0, vec![TEST_DEX_ID]);
+
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("call_with_grant failed");
+
+    assert_eq!(
+        token_balance(&svm, &grant.grant_vault_a),
+        FUNDS - PER_CALL_CAP
+    );
+    assert_eq!(
+        token_balance(&svm, &grant.grant_vault_b),
+        PER_CALL_CAP * RATE
+    );
+    assert_eq!(remaining(&svm, &grant.grant), CAP - PER_CALL_CAP);
+    assert_eq!(token_balance(&svm, &holder.vault_a), DEPOSIT - FUNDS);
+}
+
+#[test]
+fn rejects_token_2022_outflow_over_per_call_cap() {
+    let mut svm = setup_with_test_dex();
+    let holder = holder(&mut svm, &TOKEN_2022_PROGRAM_ID);
+    let grant = call_grant(&mut svm, &holder, 0, vec![TEST_DEX_ID]);
+
+    assert_custody_error(
+        swap(&mut svm, &holder, &grant, PER_CALL_CAP + 1),
+        CustodyError::PerCallCapExceeded,
+    );
+    assert_unchanged(&svm, &holder, &grant, CAP);
+}
+
+#[test]
+fn sweep_returns_token_2022_to_vault() {
+    let mut svm = setup_with_test_dex();
+    let holder = holder(&mut svm, &TOKEN_2022_PROGRAM_ID);
+    let grant = call_grant(&mut svm, &holder, 0, vec![TEST_DEX_ID]);
+    swap(&mut svm, &holder, &grant, PER_CALL_CAP).expect("call_with_grant failed");
+    let owner = holder.fixture.owner.pubkey();
+    let address = holder.fixture.address;
+
+    for (mint, source) in [
+        (holder.pool.mint_a, grant.grant_vault_a),
+        (holder.pool.mint_b, grant.grant_vault_b),
+    ] {
+        let ix = sweep_grant_vault_ix(
+            &owner,
+            &address,
+            grant.id,
+            &mint,
+            &source,
+            &TOKEN_2022_PROGRAM_ID,
+        );
+        send_as_device(&mut svm, &holder, ix).expect("sweep_grant_vault failed");
+    }
+
+    assert_eq!(token_balance(&svm, &holder.vault_a), DEPOSIT - PER_CALL_CAP);
+    assert_eq!(token_balance(&svm, &holder.vault_b), PER_CALL_CAP * RATE);
+    assert_eq!(balance(&svm, &grant.grant_vault_a), 0);
+    assert_eq!(balance(&svm, &grant.grant_vault_b), 0);
+}
+
+/// An account holding tokens of a Token-2022 mint with an extension, and
+/// its call grant 0 of that mint, not yet funded.
+struct ExtensionGrant {
+    /// The account and its devices.
+    fixture: Fixture,
+    /// Mint of the grant.
+    mint: Pubkey,
+    /// Vault token account holding [`DEPOSIT`].
+    vault_ata: Pubkey,
+    /// Grant vault token account of the mint, created by the first funding.
+    grant_vault_ata: Pubkey,
+}
+
+/// Creates an account whose vault `deposit` fills with [`DEPOSIT`] tokens
+/// of a new Token-2022 mint, and issues its call grant 0 of that mint.
+fn extension_grant(
+    svm: &mut LiteSVM,
+    deposit: impl FnOnce(&mut LiteSVM, &Pubkey) -> (Pubkey, Pubkey),
+) -> ExtensionGrant {
+    let fixture = account_with_two_devices(svm);
+    let (mint, vault_ata) = deposit(svm, &fixture.vault);
+    let grantee = Pubkey::new_unique();
+    let params = IssueGrantParams {
+        grantee,
+        mint: Some(mint),
+        per_call_cap: PER_CALL_CAP,
+        cap: CAP,
+        expires_at: now(svm) + LIFETIME,
+        recipients: vec![],
+        programs: vec![TEST_DEX_ID],
+    };
+    issue_grant(svm, &fixture.owner, &fixture.address, 0, params);
+    let grant_vault_ata = get_associated_token_address_with_program_id(
+        &grant_vault_pda(&fixture.address, 0),
+        &mint,
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    ExtensionGrant {
+        fixture,
+        mint,
+        vault_ata,
+        grant_vault_ata,
+    }
+}
+
+/// Builds a `fund_grant` of `amount` for `grant`, signed and paid by the owner device.
+fn extension_fund_ix(grant: &ExtensionGrant, amount: u64) -> Instruction {
+    let owner = grant.fixture.owner.pubkey();
+    fund_grant_ix(
+        &owner,
+        &owner,
+        &grant.fixture.address,
+        0,
+        &grant.mint,
+        &TOKEN_2022_PROGRAM_ID,
+        amount,
+    )
+}
+
+/// Builds a `sweep_grant_vault` of the grant vault token account of
+/// `grant`, signed by the owner device.
+fn extension_sweep_ix(grant: &ExtensionGrant) -> Instruction {
+    sweep_grant_vault_ix(
+        &grant.fixture.owner.pubkey(),
+        &grant.fixture.address,
+        0,
+        &grant.mint,
+        &grant.grant_vault_ata,
+        &TOKEN_2022_PROGRAM_ID,
+    )
+}
+
+#[test]
+fn funds_and_sweeps_through_accepting_transfer_hook() {
+    let mut svm = setup_with_test_hook();
+    let grant = extension_grant(&mut svm, |svm, vault| {
+        deposit_hooked_tokens(svm, vault, HookMode::Count, DEPOSIT)
+    });
+    let owner = &grant.fixture.owner;
+    let fund = with_hook_accounts(extension_fund_ix(&grant, FUNDS), &grant.mint);
+    send(&mut svm, &[fund], owner, &[]).expect("fund_grant failed");
+    assert_eq!(token_balance(&svm, &grant.grant_vault_ata), FUNDS);
+
+    let sweep = with_hook_accounts(extension_sweep_ix(&grant), &grant.mint);
+    send(&mut svm, &[sweep], owner, &[]).expect("sweep_grant_vault failed");
+
+    assert_eq!(token_balance(&svm, &grant.vault_ata), DEPOSIT);
+    assert_eq!(balance(&svm, &grant.grant_vault_ata), 0);
+    let counter = hook_counter(&svm, &grant.mint);
+    assert_eq!(counter.transfers, 2);
+    assert_eq!(counter.amount, 2 * FUNDS);
+}
+
+#[test]
+fn rejecting_transfer_hook_blocks_funding() {
+    let mut svm = setup_with_test_hook();
+    let grant = extension_grant(&mut svm, |svm, vault| {
+        deposit_hooked_tokens(svm, vault, HookMode::Reject, DEPOSIT)
+    });
+    let fund = with_hook_accounts(extension_fund_ix(&grant, FUNDS), &grant.mint);
+
+    assert_hook_error(
+        send(&mut svm, &[fund], &grant.fixture.owner, &[]),
+        HookError::Rejected,
+    );
+    assert_eq!(token_balance(&svm, &grant.vault_ata), DEPOSIT);
+    assert_eq!(balance(&svm, &grant.grant_vault_ata), 0);
+}
+
+#[test]
+fn sweeps_transfer_fee_grant_vault_after_fees_are_harvested() {
+    let mut svm = setup();
+    let fee = MintExtension::TransferFee {
+        basis_points: FEE_BASIS_POINTS,
+        maximum_fee: u64::MAX,
+    };
+    let grant = extension_grant(&mut svm, |svm, vault| {
+        deposit_extension_tokens(svm, vault, fee, DEPOSIT)
+    });
+    let owner = &grant.fixture.owner;
+    send(&mut svm, &[extension_fund_ix(&grant, FUNDS)], owner, &[]).expect("fund_grant failed");
+    let funded = FUNDS - FUNDS / 100;
+    assert_eq!(token_balance(&svm, &grant.grant_vault_ata), funded);
+
+    assert_token_2022_error(
+        send(&mut svm, &[extension_sweep_ix(&grant)], owner, &[]),
+        TokenError::AccountHasWithheldTransferFees,
+    );
+    let harvest = harvest_ix(&grant.mint, &[&grant.grant_vault_ata]);
+    send(&mut svm, &[harvest], owner, &[]).expect("harvest failed");
+    send(&mut svm, &[extension_sweep_ix(&grant)], owner, &[]).expect("sweep_grant_vault failed");
+
+    assert_eq!(
+        token_balance(&svm, &grant.vault_ata),
+        DEPOSIT - FUNDS + funded - funded.div_ceil(100)
+    );
+    assert_eq!(balance(&svm, &grant.grant_vault_ata), 0);
 }

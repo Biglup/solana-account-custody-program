@@ -5,8 +5,8 @@
 #![allow(dead_code, clippy::result_large_err)]
 
 use account_custody::{
-    accounts, instruction, CustodyError, IssueGrantParams, ACCOUNT_SEED, GRANT_SEED,
-    GRANT_VAULT_SEED, ID as PROGRAM_ID, VAULT_SEED,
+    accounts, instruction, CustodyError, IssueGrantParams, RenewGrantParams, ACCOUNT_SEED,
+    GRANT_SEED, GRANT_VAULT_SEED, ID as PROGRAM_ID, VAULT_SEED,
 };
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
@@ -294,6 +294,23 @@ pub fn issue_grant(
     let ix = issue_grant_ix(&device.pubkey(), &device.pubkey(), account, id, params);
     send(svm, &[ix], device, &[]).expect("issue_grant failed");
     grant_pda(account, id).0
+}
+
+/// Builds a `renew_grant` instruction of `grant` signed by `device`.
+pub fn renew_grant_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    grant: &Pubkey,
+    params: RenewGrantParams,
+) -> Instruction {
+    program_ix(
+        accounts::RenewGrant {
+            device: *device,
+            account: *account,
+            grant: *grant,
+        },
+        instruction::RenewGrant { params },
+    )
 }
 
 /// Builds a `close_grant` instruction signed by `device`.

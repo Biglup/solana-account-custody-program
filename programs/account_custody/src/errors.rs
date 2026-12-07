@@ -90,4 +90,7 @@ pub enum CustodyError {
     /// A grant vault was funded under a transfer grant.
     #[msg("Only a call grant can be funded")]
     NotCallGrant,
+    /// A renewal would turn a transfer grant into a call grant, or the reverse.
+    #[msg("Renewal cannot change a grant between transfer and call")]
+    GrantKindChanged,
 }

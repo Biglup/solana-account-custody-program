@@ -3,9 +3,9 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{ACCOUNT_SEED, FORBIDDEN_PROGRAMS, GRANT_SEED, MAX_PROGRAMS, MAX_RECIPIENTS},
+    constants::{ACCOUNT_SEED, GRANT_SEED},
     errors::CustodyError,
-    state::{is_distinct, CustodyAccount, Grant},
+    state::{CustodyAccount, Grant},
 };
 
 /// Terms of a new grant.
@@ -59,49 +59,10 @@ pub struct IssueGrant<'info> {
 
 /// Creates the grant under the current generation with its full cap remaining.
 ///
-/// The per call cap must be greater than zero and at most the cap, the expiry
-/// in the future and the recipients at most [`MAX_RECIPIENTS`] distinct keys.
-/// The programs must be at most [`MAX_PROGRAMS`] distinct keys, none of them
-/// in [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
+/// The terms must pass [`Grant::check_terms`].
 pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
-    require!(
-        params.per_call_cap > 0 && params.per_call_cap <= params.cap,
-        CustodyError::InvalidCap
-    );
-    require!(
-        params.expires_at > Clock::get()?.unix_timestamp,
-        CustodyError::InvalidExpiry
-    );
-    require!(
-        params.recipients.len() <= MAX_RECIPIENTS,
-        CustodyError::TooManyRecipients
-    );
-    require!(
-        is_distinct(&params.recipients),
-        CustodyError::DuplicateRecipient
-    );
-    require!(
-        params.programs.len() <= MAX_PROGRAMS,
-        CustodyError::TooManyPrograms
-    );
-    require!(
-        is_distinct(&params.programs),
-        CustodyError::DuplicateProgram
-    );
-    require!(
-        params.programs.is_empty() || params.mint.is_some(),
-        CustodyError::CallsNeedTokenGrant
-    );
-    require!(
-        params
-            .programs
-            .iter()
-            .all(|program| !FORBIDDEN_PROGRAMS.contains(program)),
-        CustodyError::ForbiddenProgram
-    );
-
     let account = &mut ctx.accounts.account;
-    ctx.accounts.grant.set_inner(Grant {
+    let grant = Grant {
         account: account.key(),
         id: account.next_grant_id,
         grantee: params.grantee,
@@ -113,7 +74,9 @@ pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) ->
         recipients: params.recipients,
         programs: params.programs,
         bump: ctx.bumps.grant,
-    });
+    };
+    grant.check_terms(Clock::get()?.unix_timestamp)?;
+    ctx.accounts.grant.set_inner(grant);
     account.next_grant_id = account
         .next_grant_id
         .checked_add(1)

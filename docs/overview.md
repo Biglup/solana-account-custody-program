@@ -43,7 +43,7 @@ The program solves both problems on chain:
 | Deposit SOL or tokens of SPL Token or Token-2022 to the vault | Anyone |
 | Withdraw SOL or tokens to any destination | Any device |
 | Replace the device list | Any device |
-| Issue a grant, close a grant, revoke every grant | Any device |
+| Issue, renew or close a grant, revoke every grant | Any device |
 | Fund or sweep a grant vault, call any program with a grant vault as signer | Any device |
 | Spend under a transfer grant, or call under a call grant, within its bounds | The grantee of that grant |
 | Pay the rent of a new account, grant or grant vault token account, or a transaction fee | Any payer, which gains no authority |
@@ -79,6 +79,8 @@ or the grantee.
 stateDiagram-v2
     [*] --> Spendable: issue_grant
     Spendable --> Spendable: spend_sol, spend_token or call_with_grant
+    Spendable --> Spendable: renew_grant
+    Expired --> Spendable: renew_grant
     Spendable --> Expired: clock passes expires_at
     Spendable --> Revoked: revoke_all_grants
     Expired --> Revoked: revoke_all_grants
@@ -91,10 +93,15 @@ stateDiagram-v2
 - **Issue.** A device creates the grant at the account's next grant id,
   under the account's current generation, with its full cap remaining.
 - **Spend.** The grantee moves funds out of the vault. Each spend lowers
-  the remaining cap by the amount. Nothing raises it.
+  the remaining cap by the amount. Only a renewal raises it.
 - **Call.** Under a call grant the grantee calls a listed program with
   the grant vault as signer. Each call lowers the remaining cap by the
   net outflow of the grant's mint from the grant vault.
+- **Renew.** A device gives a live grant, expired or not, new caps, a
+  new expiry, new recipients and new programs, and sets its remaining
+  cap to the new cap. The grant keeps its id, grantee, mint, generation
+  and grant vault, and stays a transfer grant or a call grant. A revoked
+  grant cannot be renewed.
 - **Live.** A grant is live while its generation equals the account's
   generation. Expiry is a separate rule: a live grant is spendable only
   at or before its `expires_at`.
@@ -105,8 +112,8 @@ stateDiagram-v2
   remains, and devices sweep it with `sweep_grant_vault` or unwind what
   it holds with `device_call`.
 
-A grant cannot be changed after issue. To change its terms, a device
-closes it and issues a new one.
+To change a grant's grantee or asset, or to turn a transfer grant into
+a call grant or the reverse, a device closes it and issues a new one.
 
 ## Bounds
 
@@ -116,8 +123,9 @@ closes it and issues a new one.
 | Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
-| Per call cap and cap at issue | Greater than zero. The per call cap must not exceed the cap |
-| Expiry at issue | Later than the current unix timestamp |
+| Per call cap and cap at issue or renewal | Greater than zero. The per call cap must not exceed the cap |
+| Expiry at issue or renewal | Later than the current unix timestamp |
+| Renewal | Only a live grant, expired or not. The grant keeps its grantee, mint and kind: a transfer grant renews with no programs, a call grant with at least one |
 | Spend amount | Greater than zero, at most the per call cap and at most the remaining cap |
 | Spend and call time | At or before the expiry |
 | Asset | `spend_sol` needs a SOL transfer grant, `spend_token` a transfer grant for the same mint |

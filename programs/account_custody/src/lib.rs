@@ -2,9 +2,9 @@
 //!
 //! Each user owns one permanent account: a vault address that anyone can
 //! deposit SOL or tokens of SPL Token or Token-2022 to, controlled by up to
-//! [`MAX_DEVICES`] device keys with full authority. Devices issue grants
-//! that let agent keys move one asset out of the vault within a per call
-//! cap, a remaining cap, an expiry and an optional recipient list. A token
+//! [`MAX_DEVICES`] device keys with full authority. Devices issue and renew
+//! grants that let agent keys move one asset out of the vault within a per
+//! call cap, a remaining cap, an expiry and an optional recipient list. A token
 //! grant that lists programs is a call grant instead: its agent key calls
 //! those programs with the grant's own grant vault as signer, bounded by
 //! the same caps, and devices fund and sweep that grant vault.
@@ -58,6 +58,12 @@ pub mod account_custody {
     /// vault. Any device may sign.
     pub fn issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
         instructions::issue_grant::handle_issue_grant(ctx, params)
+    }
+
+    /// Renews a live grant of the account, expired or not, with the terms in
+    /// `params` and its remaining cap set to `params.cap`. Any device may sign.
+    pub fn renew_grant(ctx: Context<RenewGrant>, params: RenewGrantParams) -> Result<()> {
+        instructions::renew_grant::handle_renew_grant(ctx, params)
     }
 
     /// Closes a grant of the account, live or dead, and returns its rent to

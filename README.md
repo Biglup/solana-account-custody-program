@@ -263,6 +263,8 @@ npm test
 - [Design](docs/design.md): accounts, seeds, instructions and their checks.
 - [Security](docs/security.md): the threat model with the tests that
   cover it, the trust assumptions and the known limitations.
+- [Deploy](docs/deploy.md): the verifiable build, deploying to devnet,
+  the upgrade authority and verifying the deployed binary.
 - [ADR 0001](docs/adr/0001-a-custom-program-rather-than-existing-ones.md):
   why a custom program rather than SPL Token delegates, Squads spending
   limits or Swig.

@@ -799,6 +799,18 @@ Tests: `creates_account_paid_by_separate_payer`,
   every vault. The rules hold only while the deployed code is this
   code. A deployment should make the program immutable or hold the
   upgrade authority under a multisig, and users should check which.
+  [Deploy](deploy.md) shows how, and how to check that the deployed
+  binary is this code. The test programs `test_dex` and `test_hook`
+  are never deployed: `scripts/deploy.sh` deploys only
+  `account_custody`, and `scripts/deploy-check.sh`, which it runs
+  first and Anchor.toml runs before `anchor deploy`, refuses any
+  deploy that names a test program or does not name
+  `account_custody`, and any `anchor test` that would deploy. Tests:
+  `deploy_check_refuses_test_programs`,
+  `deploy_check_refuses_workspace_deploys`,
+  `deploy_hook_refuses_anchor_test`,
+  `deploy_script_checks_before_deploying`,
+  `anchor_toml_guards_deploys`.
 - **Devices.** The threshold of devices has full authority. With a
   threshold of 1, a stolen device can withdraw everything and remove
   the other devices. With a higher threshold, a stolen device can only

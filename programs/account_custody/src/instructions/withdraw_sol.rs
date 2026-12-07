@@ -1,14 +1,12 @@
 //! Moves SOL out of an account vault on behalf of a device.
 
-use anchor_lang::{
-    prelude::*,
-    system_program::{transfer, Transfer},
-};
+use anchor_lang::prelude::*;
 
 use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::CustodyAccount,
+    vault::transfer_sol_from_vault,
 };
 
 /// Accounts of the `withdraw_sol` instruction.
@@ -39,22 +37,10 @@ pub struct WithdrawSol<'info> {
 
 /// Transfers `amount` lamports from the vault to the destination.
 pub fn handle_withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
-    let account_key = ctx.accounts.account.key();
-    let vault_seeds: &[&[u8]] = &[
-        VAULT_SEED,
-        account_key.as_ref(),
-        &[ctx.accounts.account.vault_bump],
-    ];
-
-    transfer(
-        CpiContext::new_with_signer(
-            ctx.accounts.system_program.key(),
-            Transfer {
-                from: ctx.accounts.vault.to_account_info(),
-                to: ctx.accounts.destination.to_account_info(),
-            },
-            &[vault_seeds],
-        ),
+    transfer_sol_from_vault(
+        &ctx.accounts.account,
+        &ctx.accounts.vault,
+        &ctx.accounts.destination,
         amount,
     )
 }

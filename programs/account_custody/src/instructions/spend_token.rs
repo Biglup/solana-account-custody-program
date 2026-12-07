@@ -1,12 +1,13 @@
 //! Moves SPL tokens out of an account vault on behalf of a grantee.
 
 use anchor_lang::prelude::*;
-use anchor_spl::token::{transfer_checked, Mint, Token, TokenAccount, TransferChecked};
+use anchor_spl::token::{Mint, Token, TokenAccount};
 
 use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::{CustodyAccount, Grant},
+    vault::transfer_tokens_from_vault,
 };
 
 /// Accounts of the `spend_token` instruction.
@@ -63,25 +64,12 @@ pub fn handle_spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
         &ctx.accounts.destination.owner,
     )?;
 
-    let account_key = ctx.accounts.account.key();
-    let vault_seeds: &[&[u8]] = &[
-        VAULT_SEED,
-        account_key.as_ref(),
-        &[ctx.accounts.account.vault_bump],
-    ];
-
-    transfer_checked(
-        CpiContext::new_with_signer(
-            ctx.accounts.token_program.key(),
-            TransferChecked {
-                from: ctx.accounts.source.to_account_info(),
-                mint: ctx.accounts.mint.to_account_info(),
-                to: ctx.accounts.destination.to_account_info(),
-                authority: ctx.accounts.vault.to_account_info(),
-            },
-            &[vault_seeds],
-        ),
+    transfer_tokens_from_vault(
+        &ctx.accounts.account,
+        &ctx.accounts.vault,
+        &ctx.accounts.mint,
+        &ctx.accounts.source,
+        &ctx.accounts.destination,
         amount,
-        ctx.accounts.mint.decimals,
     )
 }

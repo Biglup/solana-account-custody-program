@@ -35,6 +35,7 @@ use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
+use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED};
 
 /// Lamports given to every funded test keypair.
 pub const FUNDED_LAMPORTS: u64 = 10_000_000_000;
@@ -45,11 +46,29 @@ const PROGRAM_PATH: &str = concat!(
     "/../../target/deploy/account_custody.so"
 );
 
+/// Path of the test exchange binary produced by `anchor build`.
+const TEST_DEX_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../target/deploy/test_dex.so"
+);
+
+/// Tokens of the output mint the test exchange pool starts with.
+pub const POOL_LIQUIDITY: u64 = 1_000_000_000_000;
+
 /// Returns a LiteSVM instance with the account custody program loaded.
 pub fn setup() -> LiteSVM {
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(PROGRAM_ID, PROGRAM_PATH)
         .expect("program binary missing, run anchor build first");
+    svm
+}
+
+/// Returns a LiteSVM instance with the account custody program and the
+/// test exchange loaded.
+pub fn setup_with_test_dex() -> LiteSVM {
+    let mut svm = setup();
+    svm.add_program_from_file(TEST_DEX_ID, TEST_DEX_PATH)
+        .expect("test_dex binary missing, run anchor build first");
     svm
 }
 
@@ -459,6 +478,210 @@ pub fn deposit_token_2022(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pu
     (mint.pubkey(), vault_ata)
 }
 
+/// A test exchange pool of two SPL Token mints.
+pub struct Pool {
+    /// Mint authority of both mints.
+    pub issuer: Keypair,
+    /// Mint the pool takes in a swap.
+    pub mint_a: Pubkey,
+    /// Mint the pool pays out in a swap.
+    pub mint_b: Pubkey,
+    /// Pool token account of mint A.
+    pub pool_a: Pubkey,
+    /// Pool token account of mint B, holding [`POOL_LIQUIDITY`].
+    pub pool_b: Pubkey,
+}
+
+/// Derives the test exchange pool PDA, authority of the pool token accounts.
+pub fn pool_pda() -> Pubkey {
+    Pubkey::find_program_address(&[POOL_SEED], &TEST_DEX_ID).0
+}
+
+/// Creates mints A and B and the pool token accounts of the test exchange,
+/// with [`POOL_LIQUIDITY`] of mint B in the pool.
+pub fn create_pool(svm: &mut LiteSVM) -> Pool {
+    let issuer = funded_keypair(svm);
+    let mint_a = create_mint(svm, &issuer, &issuer.pubkey(), 6);
+    let mint_b = create_mint(svm, &issuer, &issuer.pubkey(), 6);
+    let pool_a = create_ata(svm, &issuer, &mint_a, &pool_pda());
+    let pool_b = create_ata(svm, &issuer, &mint_b, &pool_pda());
+    mint_to(svm, &issuer, &mint_b, &issuer, &pool_b, POOL_LIQUIDITY);
+    Pool {
+        issuer,
+        mint_a,
+        mint_b,
+        pool_a,
+        pool_b,
+    }
+}
+
+/// Builds an instruction of the test exchange from its accounts and arguments.
+pub fn dex_ix(accounts: impl ToAccountMetas, args: impl InstructionData) -> Instruction {
+    Instruction {
+        program_id: TEST_DEX_ID,
+        accounts: accounts.to_account_metas(None),
+        data: args.data(),
+    }
+}
+
+/// Builds a test exchange `swap` of `amount_in` of mint A from `user_a` for
+/// mint B paid to `user_b`, signed by `user`.
+pub fn swap_ix(
+    pool: &Pool,
+    user: &Pubkey,
+    user_a: &Pubkey,
+    user_b: &Pubkey,
+    amount_in: u64,
+    min_out: u64,
+) -> Instruction {
+    dex_ix(
+        test_dex::accounts::Swap {
+            user: *user,
+            pool: pool_pda(),
+            mint_in: pool.mint_a,
+            mint_out: pool.mint_b,
+            user_in: *user_a,
+            user_out: *user_b,
+            pool_in: pool.pool_a,
+            pool_out: pool.pool_b,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        test_dex::instruction::Swap { amount_in, min_out },
+    )
+}
+
+/// Builds the accounts of a test exchange `take_more` or `steal_other`.
+fn take_accounts(
+    user: &Pubkey,
+    mint: &Pubkey,
+    source: &Pubkey,
+    destination: &Pubkey,
+) -> test_dex::accounts::Take {
+    test_dex::accounts::Take {
+        user: *user,
+        mint: *mint,
+        source: *source,
+        destination: *destination,
+        token_program: TOKEN_PROGRAM_ID,
+    }
+}
+
+/// Builds a test exchange `take_more` that moves twice `amount` of `mint`
+/// from `source` to `destination`, signed by `user`.
+pub fn take_more_ix(
+    user: &Pubkey,
+    mint: &Pubkey,
+    source: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    dex_ix(
+        take_accounts(user, mint, source, destination),
+        test_dex::instruction::TakeMore { amount },
+    )
+}
+
+/// Builds a test exchange `steal_other` that moves `amount` of `mint` from
+/// `source` to `destination`, signed by `user`.
+pub fn steal_other_ix(
+    user: &Pubkey,
+    mint: &Pubkey,
+    source: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    dex_ix(
+        take_accounts(user, mint, source, destination),
+        test_dex::instruction::StealOther { amount },
+    )
+}
+
+/// Builds the accounts of a test exchange `approve_delegate` or `set_owner`.
+fn token_authority_accounts(
+    user: &Pubkey,
+    token_account: &Pubkey,
+) -> test_dex::accounts::TokenAuthority {
+    test_dex::accounts::TokenAuthority {
+        user: *user,
+        pool: pool_pda(),
+        token_account: *token_account,
+        token_program: TOKEN_PROGRAM_ID,
+    }
+}
+
+/// Builds a test exchange `approve_delegate` on `token_account`, signed by `user`.
+pub fn approve_delegate_ix(user: &Pubkey, token_account: &Pubkey) -> Instruction {
+    dex_ix(
+        token_authority_accounts(user, token_account),
+        test_dex::instruction::ApproveDelegate {},
+    )
+}
+
+/// Builds a test exchange `set_owner` on `token_account`, signed by `user`.
+pub fn set_owner_ix(user: &Pubkey, token_account: &Pubkey) -> Instruction {
+    dex_ix(
+        token_authority_accounts(user, token_account),
+        test_dex::instruction::SetOwner {},
+    )
+}
+
+/// Builds a test exchange `close_user_account` that empties `token_account`
+/// of `mint` into `destination` and closes it, signed by `user`.
+pub fn close_user_account_ix(
+    user: &Pubkey,
+    mint: &Pubkey,
+    token_account: &Pubkey,
+    destination: &Pubkey,
+) -> Instruction {
+    dex_ix(
+        test_dex::accounts::CloseUserAccount {
+            user: *user,
+            mint: *mint,
+            token_account: *token_account,
+            destination: *destination,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        test_dex::instruction::CloseUserAccount {},
+    )
+}
+
+/// Builds a test exchange `assign_user` that assigns `user` to the test exchange.
+pub fn assign_user_ix(user: &Pubkey) -> Instruction {
+    dex_ix(
+        test_dex::accounts::AssignUser {
+            user: *user,
+            system_program: system_program::ID,
+        },
+        test_dex::instruction::AssignUser {},
+    )
+}
+
+/// Builds a test exchange `drain_sol` of `amount` lamports from `user` to `destination`.
+pub fn drain_sol_ix(user: &Pubkey, destination: &Pubkey, amount: u64) -> Instruction {
+    dex_ix(
+        test_dex::accounts::DrainSol {
+            user: *user,
+            destination: *destination,
+            system_program: system_program::ID,
+        },
+        test_dex::instruction::DrainSol { amount },
+    )
+}
+
+/// Builds a test exchange `reenter` signed by `user` that calls the account
+/// custody program with the accounts and data of `inner`.
+pub fn reenter_ix(user: &Pubkey, inner: Instruction) -> Instruction {
+    let mut ix = dex_ix(
+        test_dex::accounts::Reenter {
+            user: *user,
+            custody_program: PROGRAM_ID,
+        },
+        test_dex::instruction::Reenter { data: inner.data },
+    );
+    ix.accounts.extend(inner.accounts);
+    ix
+}
+
 /// Returns the token amount held by `token_account`.
 pub fn token_balance(svm: &LiteSVM, token_account: &Pubkey) -> u64 {
     get_spl_account::<TokenAccount>(svm, token_account)
@@ -480,6 +703,11 @@ pub fn warp_to(svm: &mut LiteSVM, unix_timestamp: i64) {
 
 /// Asserts that `result` failed with the program error `expected`.
 pub fn assert_custody_error(result: TransactionResult, expected: CustodyError) {
+    assert_error_code(result, ERROR_CODE_OFFSET + expected as u32);
+}
+
+/// Asserts that `result` failed with the test exchange error `expected`.
+pub fn assert_dex_error(result: TransactionResult, expected: DexError) {
     assert_error_code(result, ERROR_CODE_OFFSET + expected as u32);
 }
 

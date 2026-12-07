@@ -34,6 +34,7 @@ solana-signer = "3.0"
 solana-system-interface = { version = "3.2", features = ["bincode"] }
 solana-transaction = "4.1"
 solana-transaction-error = "3.4"
+test_dex = { path = "../test_dex", features = ["no-entrypoint"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

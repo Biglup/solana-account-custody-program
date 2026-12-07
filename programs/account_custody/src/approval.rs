@@ -1,17 +1,68 @@
-//! Device signers of the instructions that need the account's threshold.
+//! Device approvals of the instructions that act on an account.
 
 use anchor_lang::prelude::*;
 
-/// Returns the keys of `device` and of `second_device` and `third_device`
-/// when present, for [`CustodyAccount::is_approved`](crate::state::CustodyAccount::is_approved).
-pub fn approvers<'info>(
-    device: &Signer<'info>,
-    second_device: &Option<Signer<'info>>,
-    third_device: &Option<Signer<'info>>,
-) -> Vec<Pubkey> {
-    [Some(device), second_device.as_ref(), third_device.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(Key::key)
-        .collect()
+use crate::{
+    constants::MAX_PASSKEYS,
+    errors::CustodyError,
+    passkey::{verify_all, PasskeyApproval},
+    state::{CustodyAccount, Device},
+};
+
+/// Number of approvals an instruction needs.
+#[derive(Clone, Copy)]
+pub enum Quorum {
+    /// The account's threshold of distinct devices.
+    Threshold,
+    /// Any one device, whatever the threshold.
+    One,
+}
+
+/// Checks that `signers` and `passkeys` approve the current instruction on
+/// `account` with `quorum`.
+///
+/// Approvals are the distinct Ed25519 devices among `signers`, counted by
+/// [`CustodyAccount::approvals`], and the distinct Secp256r1 devices of
+/// `passkeys`. `passkeys` holds at most [`MAX_PASSKEYS`] approvals
+/// (`TooManyPasskeys`), each of which must pass the checks of
+/// [`crate::passkey`] at the account's nonce and name a device of the
+/// account (`NotDevice`). When `passkeys` is not empty the nonce then rises
+/// by one, so the approvals cannot be replayed. No approval at all fails
+/// with `NotDevice`, and fewer than `quorum` with `NotEnoughApprovals`.
+pub fn approve<'info>(
+    account: &mut Account<'info, CustodyAccount>,
+    signers: &[&Option<Signer<'info>>],
+    instructions_sysvar: &AccountInfo<'info>,
+    passkeys: &[PasskeyApproval],
+    quorum: Quorum,
+) -> Result<()> {
+    require!(
+        passkeys.len() <= MAX_PASSKEYS,
+        CustodyError::TooManyPasskeys
+    );
+    let signers: Vec<Pubkey> = signers
+        .iter()
+        .filter_map(|signer| signer.as_ref().map(Key::key))
+        .collect();
+    let keys = if passkeys.is_empty() {
+        Vec::new()
+    } else {
+        let keys = verify_all(instructions_sysvar, &account.key(), account.nonce, passkeys)?;
+        require!(
+            keys.iter()
+                .all(|key| account.devices.contains(&Device::Secp256r1(*key))),
+            CustodyError::NotDevice
+        );
+        account.nonce = account.nonce.checked_add(1).ok_or(CustodyError::Overflow)?;
+        keys
+    };
+
+    let approvals = account.approvals(&signers, &keys);
+    let required = match quorum {
+        Quorum::Threshold => usize::from(account.threshold),
+        Quorum::One => 1,
+    };
+    require!(approvals > 0, CustodyError::NotDevice);
+    require!(approvals >= required, CustodyError::NotEnoughApprovals);
+    Ok(())
 }

@@ -5,7 +5,7 @@
 #![allow(dead_code, clippy::result_large_err)]
 
 use account_custody::{
-    accounts, instruction, CustodyError, IssueGrantParams, RenewGrantParams, ACCOUNT_SEED,
+    accounts, instruction, CustodyError, Device, IssueGrantParams, RenewGrantParams, ACCOUNT_SEED,
     GRANT_SEED, GRANT_VAULT_SEED, ID as PROGRAM_ID, VAULT_SEED,
 };
 use anchor_lang::{
@@ -35,13 +35,20 @@ use litesvm_token::{
     get_spl_account,
     spl_token::{error::TokenError, state::Account as TokenAccount},
 };
+use solana_account::Account;
+use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
 use solana_clock::Clock;
+use solana_instructions_sysvar::ID as INSTRUCTIONS_SYSVAR_ID;
 use solana_keypair::Keypair;
+use solana_message::{v0, AddressLookupTableAccount, VersionedMessage};
+use solana_packet::PACKET_DATA_SIZE;
+use solana_sdk_ids::address_lookup_table::ID as ADDRESS_LOOKUP_TABLE_PROGRAM_ID;
 use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
-use solana_transaction::Transaction;
+use solana_transaction::{versioned::VersionedTransaction, Transaction};
 use solana_transaction_error::TransactionError;
 use spl_transfer_hook_interface::error::TransferHookError;
+use std::borrow::Cow;
 use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED, POSITION_SEED};
 use test_hook::{Counter, HookError, COUNTER_SEED, EXTRA_ACCOUNT_METAS_SEED, ID as TEST_HOOK_ID};
 
@@ -143,7 +150,10 @@ pub fn program_ix(accounts: impl ToAccountMetas, args: impl InstructionData) -> 
     }
 }
 
-/// Signs `ixs` with `payer` as fee payer plus `signers` and sends them.
+/// Signs `ixs` with `payer` as fee payer plus `signers` and sends them as
+/// a legacy transaction.
+///
+/// Panics when the transaction does not fit [`PACKET_DATA_SIZE`].
 pub fn send(
     svm: &mut LiteSVM,
     ixs: &[Instruction],
@@ -158,9 +168,98 @@ pub fn send(
         &all_signers,
         svm.latest_blockhash(),
     );
+    send_transaction(svm, tx)
+}
+
+/// Sends `tx` and expires the blockhash, so the next transaction differs.
+///
+/// Panics when the transaction does not fit [`PACKET_DATA_SIZE`].
+pub fn send_transaction(
+    svm: &mut LiteSVM,
+    tx: impl Into<VersionedTransaction>,
+) -> TransactionResult {
+    let tx = tx.into();
+    assert_fits_packet(&tx);
     let result = svm.send_transaction(tx);
     svm.expire_blockhash();
     result
+}
+
+/// Creates an address lookup table holding `addresses` and moves to the
+/// next slot, where they are active.
+pub fn create_lookup_table(svm: &mut LiteSVM, addresses: Vec<Pubkey>) -> AddressLookupTableAccount {
+    let key = Pubkey::new_unique();
+    let slot = svm.get_sysvar::<Clock>().slot;
+    let table = AddressLookupTable {
+        meta: LookupTableMeta {
+            last_extended_slot: slot,
+            ..LookupTableMeta::new(key)
+        },
+        addresses: Cow::Borrowed(&addresses),
+    };
+    let data = table
+        .serialize_for_tests()
+        .expect("lookup table does not serialize");
+    let account = Account {
+        lamports: svm.minimum_balance_for_rent_exemption(data.len()),
+        data,
+        owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+    };
+    svm.set_account(key, account)
+        .expect("set lookup table failed");
+    svm.warp_to_slot(slot + 1);
+    AddressLookupTableAccount { key, addresses }
+}
+
+/// Builds `ixs` as a version 0 transaction paid by `payer` and signed by
+/// `signers`, with a new address lookup table holding every account of
+/// `ixs` that is not a signer.
+///
+/// The transaction keeps the signers and the programs it invokes as static
+/// keys, since a lookup table can hold neither.
+pub fn v0_transaction(
+    svm: &mut LiteSVM,
+    ixs: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+) -> VersionedTransaction {
+    let mut addresses: Vec<Pubkey> = Vec::new();
+    for meta in ixs.iter().flat_map(|ix| &ix.accounts) {
+        if !meta.is_signer && meta.pubkey != payer.pubkey() && !addresses.contains(&meta.pubkey) {
+            addresses.push(meta.pubkey);
+        }
+    }
+    let table = create_lookup_table(svm, addresses);
+    let message = v0::Message::try_compile(&payer.pubkey(), ixs, &[table], svm.latest_blockhash())
+        .expect("message does not compile");
+    let mut all_signers = vec![payer];
+    all_signers.extend_from_slice(signers);
+    VersionedTransaction::try_new(VersionedMessage::V0(message), &all_signers)
+        .expect("signing failed")
+}
+
+/// Returns the serialized size of `tx`, in bytes.
+pub fn transaction_size(tx: &VersionedTransaction) -> usize {
+    bincode::serialized_size(tx)
+        .expect("transaction does not serialize")
+        .try_into()
+        .expect("transaction size out of range")
+}
+
+/// Asserts that `tx` fits [`PACKET_DATA_SIZE`].
+pub fn assert_fits_packet(tx: &VersionedTransaction) {
+    let size = transaction_size(tx);
+    assert!(
+        size <= PACKET_DATA_SIZE,
+        "transaction of {size} bytes exceeds {PACKET_DATA_SIZE}"
+    );
+}
+
+/// Returns `keys` as Ed25519 devices.
+pub fn ed25519_devices(keys: &[Pubkey]) -> Vec<Device> {
+    keys.iter().copied().map(Device::Ed25519).collect()
 }
 
 /// An account with two devices.
@@ -180,7 +279,12 @@ pub struct Fixture {
 pub fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
     let owner = funded_keypair(svm);
     let second_device = funded_keypair(svm);
-    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()], 1);
+    let address = create_account(
+        svm,
+        &owner,
+        ed25519_devices(&[owner.pubkey(), second_device.pubkey()]),
+        1,
+    );
     let (vault, _) = vault_pda(&address);
     Fixture {
         owner,
@@ -194,7 +298,7 @@ pub fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
 pub fn create_account_ix(
     owner: &Pubkey,
     payer: &Pubkey,
-    devices: Vec<Pubkey>,
+    devices: Vec<Device>,
     threshold: u8,
 ) -> Instruction {
     program_ix(
@@ -213,7 +317,7 @@ pub fn create_account_ix(
 pub fn create_account(
     svm: &mut LiteSVM,
     owner: &Keypair,
-    devices: Vec<Pubkey>,
+    devices: Vec<Device>,
     threshold: u8,
 ) -> Pubkey {
     let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices, threshold);
@@ -226,17 +330,22 @@ pub fn create_account(
 pub fn set_devices_ix(
     device: &Pubkey,
     account: &Pubkey,
-    devices: Vec<Pubkey>,
+    devices: Vec<Device>,
     threshold: u8,
 ) -> Instruction {
     program_ix(
         accounts::SetDevices {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             account: *account,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::SetDevices { devices, threshold },
+        instruction::SetDevices {
+            devices,
+            threshold,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -249,15 +358,19 @@ pub fn withdraw_sol_ix(
 ) -> Instruction {
     program_ix(
         accounts::WithdrawSol {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             account: *account,
             vault: vault_pda(account).0,
             destination: *destination,
             system_program: system_program::ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::WithdrawSol { amount },
+        instruction::WithdrawSol {
+            amount,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -273,7 +386,7 @@ pub fn withdraw_token_ix(
 ) -> Instruction {
     program_ix(
         accounts::WithdrawToken {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             account: *account,
@@ -282,8 +395,12 @@ pub fn withdraw_token_ix(
             source: *source,
             destination: *destination,
             token_program: *token_program,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::WithdrawToken { amount },
+        instruction::WithdrawToken {
+            amount,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -297,15 +414,19 @@ pub fn issue_grant_ix(
 ) -> Instruction {
     program_ix(
         accounts::IssueGrant {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             payer: *payer,
             account: *account,
             grant: grant_pda(account, id).0,
             system_program: system_program::ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::IssueGrant { params },
+        instruction::IssueGrant {
+            params,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -331,13 +452,17 @@ pub fn renew_grant_ix(
 ) -> Instruction {
     program_ix(
         accounts::RenewGrant {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             account: *account,
             grant: *grant,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::RenewGrant { params },
+        instruction::RenewGrant {
+            params,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -345,12 +470,13 @@ pub fn renew_grant_ix(
 pub fn close_grant_ix(device: &Pubkey, account: &Pubkey, grant: &Pubkey) -> Instruction {
     program_ix(
         accounts::CloseGrant {
-            device: *device,
+            device: Some(*device),
             account: *account,
             vault: vault_pda(account).0,
             grant: *grant,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::CloseGrant {},
+        instruction::CloseGrant { passkeys: vec![] },
     )
 }
 
@@ -447,16 +573,18 @@ pub fn device_call_ix(
     let grant_vault = grant_vault_pda(account, id);
     let ix = program_ix(
         accounts::DeviceCall {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             account: *account,
             grant_vault,
             target_program: inner.program_id,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
         instruction::DeviceCall {
             grant_id: id,
             data: inner.data,
+            passkeys: vec![],
         },
     );
     forward(ix, inner.accounts, &grant_vault)
@@ -478,7 +606,7 @@ pub fn fund_grant_ix(
     let grant_vault = grant_vault_pda(account, id);
     program_ix(
         accounts::FundGrant {
-            device: *device,
+            device: Some(*device),
             second_device: None,
             third_device: None,
             payer: *payer,
@@ -496,8 +624,12 @@ pub fn fund_grant_ix(
             token_program: *token_program,
             associated_token_program: ASSOCIATED_TOKEN_PROGRAM_ID,
             system_program: system_program::ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::FundGrant { amount },
+        instruction::FundGrant {
+            amount,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -515,7 +647,7 @@ pub fn sweep_grant_vault_ix(
     let vault = vault_pda(account).0;
     program_ix(
         accounts::SweepGrantVault {
-            device: *device,
+            device: Some(*device),
             account: *account,
             vault,
             grant_vault: grant_vault_pda(account, id),
@@ -524,8 +656,12 @@ pub fn sweep_grant_vault_ix(
             destination: get_associated_token_address_with_program_id(&vault, mint, token_program),
             token_program: *token_program,
             system_program: system_program::ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::SweepGrantVault { grant_id: id },
+        instruction::SweepGrantVault {
+            grant_id: id,
+            passkeys: vec![],
+        },
     )
 }
 
@@ -533,10 +669,11 @@ pub fn sweep_grant_vault_ix(
 pub fn revoke_all_grants_ix(device: &Pubkey, account: &Pubkey) -> Instruction {
     program_ix(
         accounts::RevokeAllGrants {
-            device: *device,
+            device: Some(*device),
             account: *account,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
         },
-        instruction::RevokeAllGrants {},
+        instruction::RevokeAllGrants { passkeys: vec![] },
     )
 }
 

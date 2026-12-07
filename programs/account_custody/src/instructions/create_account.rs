@@ -5,13 +5,13 @@ use anchor_lang::prelude::*;
 use crate::{
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
-    state::CustodyAccount,
+    state::{CustodyAccount, Device},
 };
 
 /// Accounts of the `create_account` instruction.
 #[derive(Accounts)]
 pub struct CreateAccount<'info> {
-    /// Key the account is derived from. Must be one of the devices.
+    /// Key the account is derived from. Must be one of the Ed25519 devices.
     pub owner: Signer<'info>,
     /// Pays the rent of the new account. May differ from the owner.
     #[account(mut)]
@@ -32,17 +32,17 @@ pub struct CreateAccount<'info> {
 /// Initializes the account with `devices`, `threshold`, generation 0 and no
 /// grants issued.
 ///
-/// The device list must hold 1 to [`MAX_DEVICES`](crate::constants::MAX_DEVICES)
-/// distinct keys and include the owner, and the threshold must be 1 to the
-/// number of devices, at most [`MAX_THRESHOLD`](crate::constants::MAX_THRESHOLD).
+/// The device list and threshold must pass
+/// [`CustodyAccount::validate_devices`], and the list must hold the owner
+/// as an Ed25519 device.
 pub fn handle_create_account(
     ctx: Context<CreateAccount>,
-    devices: Vec<Pubkey>,
+    devices: Vec<Device>,
     threshold: u8,
 ) -> Result<()> {
     CustodyAccount::validate_devices(&devices, threshold)?;
     require!(
-        devices.contains(&ctx.accounts.owner.key()),
+        devices.contains(&Device::Ed25519(ctx.accounts.owner.key())),
         CustodyError::OwnerNotDevice
     );
 
@@ -56,6 +56,7 @@ pub fn handle_create_account(
         threshold,
         generation: 0,
         next_grant_id: 0,
+        nonce: 0,
         bump: ctx.bumps.account,
         vault_bump,
     });

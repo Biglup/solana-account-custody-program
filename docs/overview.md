@@ -21,8 +21,10 @@ at once without moving any funds.
 The program solves both problems on chain:
 
 - The **vault** address never changes. Funds stay there while the user
-  adds and removes **devices**.
-- The account needs a **threshold** of its devices, 1 to 3, to approve
+  adds and removes **devices**. A device is a Solana key or a
+  **passkey**, so the user can control the account from a phone or a
+  browser.
+- The account needs a **threshold** of its devices to approve
   each sensitive action, such as a withdrawal or a new grant. Any one
   device can still stop agents and recover a grant vault's funds.
   Losing a device costs nothing while the threshold of devices remains.
@@ -42,7 +44,7 @@ The program solves both problems on chain:
 
 | Action | Who may do it |
 | --- | --- |
-| Create the account | The owner key, which must be one of the initial devices |
+| Create the account | The owner key, which must be one of the initial devices, as a Solana key |
 | Deposit SOL or tokens of SPL Token or Token-2022 to the vault | Anyone |
 | Withdraw SOL or tokens to any destination | The threshold of devices |
 | Replace the device list and the threshold | The threshold of devices |
@@ -53,17 +55,39 @@ The program solves both problems on chain:
 | Pay the rent of a new account, grant or grant vault token account, or a transaction fee | Any payer, which gains no authority |
 | Read an account's state and grants | Anyone |
 
-The **threshold** is the number of distinct devices that must sign a
-sensitive instruction. An instruction carries its device and up to two
-more approving devices, so the threshold is at most 3. A key that signs
-twice counts once, and a signer that is not a device counts for nothing.
+A **device** is an Ed25519 key, a Solana key that approves by signing
+the transaction, or a **passkey**, a WebAuthn credential whose P-256 key
+approves with an assertion that the transaction's secp256r1 signature
+verification checks. A passkey approval signs a challenge bound to the
+account, the instruction with its accounts, their signer and writable
+flags and its arguments, the
+account's **nonce** and a `valid_until` at most 10 minutes ahead. The
+nonce rises with every instruction approved by a passkey, so an
+approval works once, and landing any such instruction voids every other
+approval made for the old nonce.
+
+The **threshold** is the number of distinct devices that must approve a
+sensitive instruction. An instruction carries up to three device
+signers and one passkey approval, since a second passkey approval would
+not fit the largest instructions in one transaction. The threshold is
+therefore at most one passkey device plus 3 Ed25519 devices, and at
+most 3. Its costliest quorum, two Ed25519 signers and a passkey, fits
+every instruction in a legacy transaction only under browser
+conditions, so clients send passkey approvals as version 0 transactions
+with an address lookup table; even then the largest `set_devices`,
+`issue_grant` and `renew_grant` need some optional parts left out in
+the worst cases, as [Design](design.md#transaction-size) measures. An account of passkeys only has a
+threshold of 1: any one of its passkeys acts alone. A device that
+approves twice counts once, and a signer that is not a device counts
+for nothing.
 Closing a grant, revoking every grant and sweeping a grant vault need
 one device, so stopping agents and returning a grant vault's funds to
 the vault never waits for a quorum.
 
-The **owner** is the key the account address is derived from. After
-creation it is one device like any other, and the threshold of devices
-can remove it.
+The **owner** is the key the account address is derived from. It is a
+Solana key and must sign the creation. After creation it is one device
+like any other, and the threshold of devices can remove it, leaving
+passkeys only if the user wants.
 
 A **grantee** is a key named in a grant. It holds no other authority. A
 device that is not the grantee cannot spend or call under the grant.
@@ -72,7 +96,7 @@ A grant is a **transfer grant** when its program list is empty and a
 **call grant** otherwise. A transfer grant spends from the vault with
 `spend_sol` or `spend_token` and cannot call. A call grant is always a
 token grant. It calls with `call_with_grant` from its grant vault and
-cannot transfer. Its recipient list does not apply to calls.
+cannot transfer, so it lists no recipients.
 
 To trade SOL, the devices issue a call grant for the native mint, wrapped
 SOL. The vault's associated token account for the native mint must
@@ -84,7 +108,8 @@ token account. To unwrap it, the devices withdraw it with
 `withdraw_token` to a token account they control and close that account.
 
 A **payer** signs only to pay. It may differ from the owner, the device
-or the grantee.
+or the grantee. An instruction approved by passkeys alone needs a payer
+as its only signer.
 
 ## Grant lifecycle
 
@@ -141,10 +166,12 @@ devices issues a new one.
 
 | Bound | Value |
 | --- | --- |
-| Devices per account | 1 to 8, no duplicates |
-| Threshold | 1 to the number of devices, at most 3. Set at creation and by `set_devices` |
-| Approvals | The distinct devices among the `device`, `second_device` and `third_device` signers of one instruction |
-| Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
+| Devices per account | 1 to 8, no duplicates. Each an Ed25519 key or a passkey, its 33 byte compressed P-256 key. The owner is an Ed25519 device at creation |
+| Threshold | 1 to the approvals the devices can give: one passkey device plus up to 3 Ed25519 devices, at most 3. Set at creation and by `set_devices` |
+| Approvals | The distinct Ed25519 devices among the `device`, `second_device` and `third_device` signers of one instruction, at most 3, plus the passkey device of at most 1 valid passkey approval |
+| Passkey approval | A WebAuthn assertion with the user present flag over the challenge of the instruction, its accounts, the account, the account's nonce and the approval's `valid_until`, whose signature a secp256r1 instruction of the same transaction verifies from its own data. The instruction runs at the transaction's top level. Valid at one nonce only, and only until `valid_until`, which is at most 600 seconds ahead of the clock |
+| Transaction size | A transaction holds at most 1232 bytes. Approved by two Ed25519 signers, the first paying the fee, and one passkey with browser client data, every instruction that needs the threshold fits a legacy transaction with its largest arguments, with 100 bytes left for `fund_grant` and 106 for `issue_grant`. Passkey approvals should use a version 0 transaction with an address lookup table of the static keys. Under the realistic worst cases, an Android app origin of 64 characters or a cross origin frame with origin and top origin of 64 characters each, with compute budget instructions and 16 bytes of authenticator extensions, `withdraw_sol`, `withdraw_token` and `fund_grant` with transfer hook accounts, and `device_call` measure 920 to 1113 bytes with either fee payer. `set_devices` of 8 devices with a relayer or in a cross origin frame, `issue_grant` of 4 recipients or programs with a relayer and `renew_grant` of 4 with a relayer in a cross origin frame take 1240 to 1355 bytes, so a client leaves out the compute budget instructions, has a device pay or sends a shorter list. From any account, `set_devices` can lower the threshold or shrink the device list in one transaction. The fee payer must be a funded key |
+| Recipients per grant | 0 to 4, no duplicates. An empty list allows any recipient. A call grant lists none |
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
 | Per call cap and cap at issue or renewal | Greater than zero. The per call cap must not exceed the cap |

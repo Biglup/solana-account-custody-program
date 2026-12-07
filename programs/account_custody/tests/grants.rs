@@ -94,7 +94,7 @@ fn issues_grant_with_every_field() {
         period: 86_400,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![Pubkey::new_unique(), Pubkey::new_unique()],
-        programs: vec![Pubkey::new_unique()],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &fixture.second_device.pubkey(),
@@ -127,7 +127,7 @@ fn issues_grant_with_every_field() {
     assert_eq!(account.next_grant_id, 1);
     assert_eq!(
         account.devices,
-        vec![fixture.owner.pubkey(), fixture.second_device.pubkey()]
+        ed25519_devices(&[fixture.owner.pubkey(), fixture.second_device.pubkey()])
     );
     assert_eq!(
         balance(&svm, &fixture.second_device.pubkey()),
@@ -416,11 +416,10 @@ fn rejects_duplicate_recipients() {
 }
 
 #[test]
-fn accepts_max_programs_and_max_recipients() {
+fn accepts_max_programs() {
     let mut svm = setup();
     let fixture = account_with_two_devices(&mut svm);
     let params = IssueGrantParams {
-        recipients: (0..MAX_RECIPIENTS).map(|_| Pubkey::new_unique()).collect(),
         programs: (0..MAX_PROGRAMS).map(|_| Pubkey::new_unique()).collect(),
         ..token_params(&svm)
     };
@@ -434,8 +433,31 @@ fn accepts_max_programs_and_max_recipients() {
     );
 
     let grant: Grant = fetch(&svm, &address);
-    assert_eq!(grant.recipients, params.recipients);
     assert_eq!(grant.programs, params.programs);
+}
+
+#[test]
+fn rejects_recipients_on_call_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let params = IssueGrantParams {
+        recipients: vec![Pubkey::new_unique()],
+        programs: vec![Pubkey::new_unique()],
+        ..token_params(&svm)
+    };
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        0,
+        params,
+    );
+
+    assert_custody_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        CustodyError::RecipientsNeedTransferGrant,
+    );
+    assert!(svm.get_account(&grant_pda(&fixture.address, 0).0).is_none());
 }
 
 #[test]
@@ -660,6 +682,7 @@ fn renews_call_grant_with_other_programs() {
     let issued = call_params(&svm);
     let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
     let params = RenewGrantParams {
+        recipients: vec![],
         programs: (0..MAX_PROGRAMS).map(|_| Pubkey::new_unique()).collect(),
         ..renew_params(&svm)
     };
@@ -782,6 +805,7 @@ fn rejects_renewal_listing_forbidden_program() {
     let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
     let before = svm.get_account(&grant);
     let params = RenewGrantParams {
+        recipients: vec![],
         programs: vec![Pubkey::new_unique(), token::ID],
         ..renew_params(&svm)
     };
@@ -824,6 +848,25 @@ fn rejects_renewal_turning_call_grant_into_transfer_grant() {
     assert_custody_error(
         renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
         CustodyError::GrantKindChanged,
+    );
+    assert_eq!(svm.get_account(&grant), before);
+}
+
+#[test]
+fn rejects_renewal_listing_recipients_on_call_grant() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let issued = call_params(&svm);
+    let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, issued);
+    let before = svm.get_account(&grant);
+    let params = RenewGrantParams {
+        programs: vec![Pubkey::new_unique()],
+        ..renew_params(&svm)
+    };
+
+    assert_custody_error(
+        renew(&mut svm, &fixture.owner, &fixture.address, &grant, params),
+        CustodyError::RecipientsNeedTransferGrant,
     );
     assert_eq!(svm.get_account(&grant), before);
 }

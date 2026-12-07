@@ -1,19 +1,22 @@
-//! Replaces the device keys of an account.
+//! Replaces the devices of an account.
 
 use anchor_lang::prelude::*;
 
 use crate::{
-    approval::approvers, constants::ACCOUNT_SEED, errors::CustodyError, state::CustodyAccount,
+    approval::{approve, Quorum},
+    constants::ACCOUNT_SEED,
+    passkey::PasskeyApproval,
+    state::{CustodyAccount, Device},
 };
 
 /// Accounts of the `set_devices` instruction.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct SetDevices<'info> {
-    /// A current device of the account.
-    pub device: Signer<'info>,
+    /// A current device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
@@ -22,27 +25,41 @@ pub struct SetDevices<'info> {
     #[account(
         mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Replaces the device list with `devices` and the threshold with
 /// `threshold`.
 ///
-/// The new list must hold 1 to [`MAX_DEVICES`](crate::constants::MAX_DEVICES)
-/// distinct keys, and the threshold must be 1 to the number of devices, at
-/// most [`MAX_THRESHOLD`](crate::constants::MAX_THRESHOLD). Removed devices
-/// lose their authority at once.
+/// The new list and threshold must pass
+/// [`CustodyAccount::validate_devices`]. Removed devices lose their
+/// authority at once. `passkeys` holds the passkey approvals, empty when
+/// none.
 pub fn handle_set_devices(
     ctx: Context<SetDevices>,
-    devices: Vec<Pubkey>,
+    devices: Vec<Device>,
     threshold: u8,
+    passkeys: Vec<PasskeyApproval>,
 ) -> Result<()> {
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
     CustodyAccount::validate_devices(&devices, threshold)?;
-    let account = &mut ctx.accounts.account;
+    let account = &mut accounts.account;
     account.devices = devices;
     account.threshold = threshold;
     Ok(())

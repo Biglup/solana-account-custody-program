@@ -14,7 +14,7 @@ why calls are signed by grant vaults in
 
 | Account | Kind | Holds |
 | --- | --- | --- |
-| `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `threshold`, `generation`, `next_grant_id`, its bump and the vault bump |
+| `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `threshold`, `generation`, `next_grant_id`, `nonce`, its bump and the vault bump |
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
 | `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `cap`, `remaining`, `period`, `last_reset`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | Associated token account of SPL Token or Token-2022 | The tokens of one mint |
@@ -22,9 +22,18 @@ why calls are signed by grant vaults in
 | Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices, received in calls or sent by anyone |
 
 The structs are in [state.rs](../programs/account_custody/src/state.rs).
-A `mint` of `None` marks a SOL grant. The vault token accounts are not
-created by the program. Anyone can create one with the associated token
-account program and deposit to it.
+Each device is a `Device`: `Ed25519`, a Solana key that approves by
+signing the transaction, or `Secp256r1`, a passkey stored as its 33 byte
+compressed P-256 public key, which approves as described in
+[Passkeys](#passkeys), its key's length being `PASSKEY_KEY_LEN`. Borsh
+encodes a `Device` as its variant byte, 0 for `Ed25519` or 1 for
+`Secp256r1`, followed by its 32 or 33 byte key, so the `devices`
+argument of `create_account` and `set_devices` is a little endian `u32`
+count followed by 33 or 34 bytes per device. `nonce`
+counts the instructions approved by passkeys. A `mint` of `None` marks a
+SOL grant. The vault token accounts are not created by the program.
+Anyone can create one with the associated token account program and
+deposit to it.
 
 The `CustodyAccount` is never closed. A `Grant` is closed by
 `close_grant`. The vault holds no data and is never closed. A grant
@@ -62,28 +71,30 @@ the canonical bump.
 After creation, every instruction checks the `CustodyAccount` against
 its seeds and stored bump. Every instruction that names the vault
 checks it against the account's vault seeds and stored vault bump.
-"Threshold" in the table means the approvals described in
-[Approvals](#approvals).
+"Threshold" in the table means the account's threshold of approvals and
+"one approval" a single one, both described in [Approvals](#approvals).
+Every instruction that takes approvals also takes the instructions
+sysvar, checked by address.
 
 | Instruction | Signers | Checks | Effect |
 | --- | --- | --- | --- |
-| `create_account` | Owner, payer | 1 to 8 distinct devices; the owner is among them; a threshold of 1 to the number of devices, at most 3; no account yet at the owner's address | Creates the account with the threshold at generation 0 and grant id 0 |
-| `set_devices` | Device, approving devices | Signer is a device; threshold; 1 to 8 distinct devices; a threshold of 1 to the number of new devices, at most 3 | Replaces the device list and the threshold |
-| `withdraw_sol` | Device, approving devices | Signer is a device; threshold | Transfers lamports from the vault to any address |
-| `withdraw_token` | Device, approving devices | Signer is a device; threshold; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
-| `issue_grant` | Device, approving devices, payer | Signer is a device; threshold; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; period 0 or at least 60 seconds; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation with `remaining` equal to `cap` and `last_reset` set to now, and raises `next_grant_id` |
-| `renew_grant` | Device, approving devices | Signer is a device; threshold; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `cap`, `period`, `expires_at`, `recipients` and `programs`, sets `remaining` to the new cap and `last_reset` to now |
-| `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
-| `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
+| `create_account` | Owner, payer | 1 to 8 distinct devices; the owner is among them as an `Ed25519` device; a threshold of 1 to the approvals the devices can give; no account yet at the owner's address | Creates the account with the threshold at generation 0, grant id 0 and nonce 0 |
+| `set_devices` | Approving devices | Threshold; 1 to 8 distinct devices; a threshold of 1 to the approvals the new devices can give | Replaces the device list and the threshold |
+| `withdraw_sol` | Approving devices | Threshold | Transfers lamports from the vault to any address |
+| `withdraw_token` | Approving devices | Threshold; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
+| `issue_grant` | Approving devices, payer | Threshold; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; period 0 or at least 60 seconds; expiry in the future; at most 4 distinct recipients; at most 4 distinct programs; programs only on a token grant; recipients only on a transfer grant; no forbidden program | Creates the grant under the current generation with `remaining` equal to `cap` and `last_reset` set to now, and raises `next_grant_id` |
+| `renew_grant` | Approving devices | Threshold; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `cap`, `period`, `expires_at`, `recipients` and `programs`, sets `remaining` to the new cap and `last_reset` to now |
+| `close_grant` | Approving device | One approval; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
+| `revoke_all_grants` | Approving device | One approval | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers lamports to the destination |
 | `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers tokens to the destination |
 | `call_with_grant` | Grantee | See [Calls](#calls) | Refills the grant when a period has passed, calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
-| `fund_grant` | Device, approving devices, payer | Signer is a device; threshold; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
-| `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
-| `device_call` | Device, approving devices | Signer is a device; threshold; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
+| `fund_grant` | Approving devices, payer | Threshold; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
+| `sweep_grant_vault` | Approving device | One approval; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
+| `device_call` | Approving devices | Threshold; the grant vault derives from this account and the given grant id; the target is executable and not this program (`CallToSelf`) | Calls the target with the grant vault as signer. No cap applies |
 
 `close_grant`, `revoke_all_grants` and `sweep_grant_vault` need one
-device whatever the threshold, so stopping agents and returning a grant
+approval whatever the threshold, so stopping agents and returning a grant
 vault's funds to the vault never wait for a quorum.
 
 `issue_grant` and `renew_grant` check the new terms with the same rules,
@@ -94,8 +105,9 @@ per call cap at most the cap (`InvalidCap`), a period of 0 or at least
 (`TooManyRecipients`), no duplicate recipient (`DuplicateRecipient`),
 at most `MAX_PROGRAMS` programs (`TooManyPrograms`), no duplicate
 program (`DuplicateProgram`), a non empty program list only on a token
-grant (`CallsNeedTokenGrant`), and no program in `FORBIDDEN_PROGRAMS`
-(`ForbiddenProgram`). The constants are in
+grant (`CallsNeedTokenGrant`), no recipient on a grant that lists
+programs (`RecipientsNeedTransferGrant`), and no program in
+`FORBIDDEN_PROGRAMS` (`ForbiddenProgram`). The constants are in
 [constants.rs](../programs/account_custody/src/constants.rs).
 
 `renew_grant` accepts an expired grant but not a dead one. It never
@@ -141,29 +153,469 @@ calls.
 
 ## Approvals
 
-`set_devices`, `withdraw_sol`, `withdraw_token`, `issue_grant`,
-`renew_grant`, `fund_grant` and `device_call` take three device
-accounts: the `device` signer, then two optional signers,
-`second_device` and `third_device`. A client leaves an optional signer
-out by passing the program id in its place, Anchor's encoding of an
-absent optional account. The checks are, in this order:
+Every instruction that acts for the devices takes up to three device
+signers and a final `passkeys` argument. `set_devices`, `withdraw_sol`,
+`withdraw_token`, `issue_grant`, `renew_grant`, `fund_grant` and
+`device_call` take three optional signers, `device`, `second_device` and
+`third_device`. `close_grant`, `revoke_all_grants` and
+`sweep_grant_vault` take one, `device`. A client leaves an optional
+signer out by passing the program id in its place, Anchor's encoding of
+an absent optional account. `passkeys` is a list of `PasskeyApproval`,
+empty when no passkey approves. `approval::approve` makes the checks,
+first in each instruction handler, in this order:
 
-1. The `device` signer is a device of the account (`NotDevice`).
-2. `CustodyAccount::approvals` counts the devices of the account found
-   among the three signers. Each device counts once, so a key passed in
-   two slots counts once, and a signer that is not a device counts for
-   nothing.
-3. The count is at least the account's `threshold`
+1. When `passkeys` is not empty, each approval passes the checks of
+   [Passkeys](#passkeys), and the key its secp256r1 instruction verifies
+   is a `Secp256r1` device of the account (`NotDevice`). The account's `nonce` then rises by one.
+2. `CustodyAccount::approvals` counts the `Ed25519` devices of the
+   account found among the signers and the `Secp256r1` devices found
+   among the passkey keys. Each device counts once, so a key passed in
+   two slots or two approvals counts once, and a signer that is not a
+   device counts for nothing.
+3. The count is above zero (`NotDevice`).
+4. The count is at least the account's `threshold` for an instruction
+   that needs the threshold, or at least 1 for the others
    (`NotEnoughApprovals`).
 
-Approvals never come from the remaining accounts. `withdraw_token` and
-`fund_grant` forward them to a transfer hook and `device_call` to the
-called program, so an account there carries no authority over the
-custody account. With three device slots, an instruction counts at most
-three approvals, so `threshold` is 1 to the number of devices and at
-most `MAX_THRESHOLD`, 3. `create_account` and `set_devices` refuse any
-other value (`InvalidThreshold`). `set_devices` is approved under the
-current devices and threshold and sets the new ones.
+Approvals never come from the remaining accounts. `withdraw_token`,
+`fund_grant` and `sweep_grant_vault` forward them to a transfer hook and
+`device_call` to the called program, so an account there carries no
+authority over the custody account.
+
+An instruction counts at most `MAX_SIGNERS`, 3, `Ed25519` approvals, one
+per slot, and carries at most `MAX_PASSKEYS`, 1, passkey approval
+(`TooManyPasskeys`), checked before any other. `create_account` and
+`set_devices` refuse a threshold of 0, above what the devices can give,
+one `Secp256r1` device plus up to 3 `Ed25519` devices, or above
+`MAX_THRESHOLD`, 3 (`InvalidThreshold`), so the devices can reach the
+threshold within one transaction. With the largest arguments that
+transaction may need to be a version 0 transaction with a lookup table
+and to leave out optional parts, as [Transaction
+size](#transaction-size) shows. An account whose devices are all
+passkeys has a threshold of 1: any one of its passkeys acts alone. A
+quorum of 2 or 3 combines one passkey with `Ed25519` devices.
+`set_devices` is approved under the current devices and threshold and
+sets the new ones.
+
+## Passkeys
+
+A passkey device approves an instruction with a WebAuthn assertion, as
+produced by `navigator.credentials.get` in a browser or the platform
+passkey API on a phone, and the Solana secp256r1 signature verification
+precompile checks the assertion's signature. The fee payer can be any
+funded key, so a user with passkey devices only needs no Solana key of
+its own.
+The verification is in
+[passkey.rs](../programs/account_custody/src/passkey.rs).
+
+Passkey approvals need a cluster where the secp256r1 precompile is
+active. The program only reads the secp256r1 instruction; the runtime
+verifies its signature. Where the precompile is not active, a
+transaction holding a secp256r1 instruction fails, so an account whose
+devices are all passkeys cannot act there.
+
+### Challenge
+
+The challenge the passkey signs binds the approval to this program, the
+account, the account's current `nonce`, the approval's `valid_until`,
+the instruction and its accounts with their signer and writable flags.
+With `||` for concatenation and
+`sha256` for SHA-256, it is:
+
+```text
+digest = sha256(
+    "solana-account-custody"               22 bytes, PASSKEY_DOMAIN
+    || program id                          32 bytes
+    || CustodyAccount key                  32 bytes
+    || nonce                               8 bytes, little endian u64
+    || valid_until                         8 bytes, little endian i64
+    || sha256(accounts)                    32 bytes
+    || sha256(instruction data prefix)     32 bytes
+)
+challenge = base64url(digest), without padding, 43 characters
+```
+
+- `nonce` is the `CustodyAccount`'s `nonce` when the instruction runs.
+- `valid_until` is the unix timestamp the approval carries.
+- `accounts` is, for every account of the instruction in order, the
+  remaining accounts included, its 32 byte key followed by one flags
+  byte: bit 0, `0x01`, set when the account is a signer and bit 1,
+  `0x02`, set when it is writable. An absent optional signer counts as
+  the program id in its slot, with no flags.
+- The flags are the ones the instructions sysvar shows, which are the
+  transaction's, not the instruction's: an account is a signer when the
+  transaction requires its signature, and writable when the transaction
+  locks it as writable, that is when any of its instructions marks it
+  writable or it is the fee payer, unless the runtime demotes it as a
+  reserved account, such as a sysvar or a builtin program, or as a
+  program the transaction invokes. A device signer that also pays the
+  fee is therefore a writable signer. A client computes the flags from
+  the transaction it will send.
+- The instructions sysvar shows the same keys and flags for a version 0
+  transaction that loads accounts from address lookup tables as for a
+  legacy transaction, so the challenge does not depend on the
+  transaction's format. Test:
+  `instructions_sysvar_resolves_lookup_table_accounts` in
+  [passkeys.rs](../programs/account_custody/tests/passkeys.rs).
+- `instruction data prefix` is the instruction data, the 8 byte Anchor
+  discriminator and every argument, without the borsh encoded `passkeys`
+  argument at its end. A client builds the instruction with an empty
+  `passkeys` list, whose encoding is the four zero bytes of its length,
+  and drops those four bytes.
+
+Test vector, checked by `challenge_matches_test_vector` in
+[passkey.rs](../programs/account_custody/src/passkey.rs):
+
+| Input | Value |
+| --- | --- |
+| Program id | `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH` |
+| `CustodyAccount` key | 32 bytes of `0x03` |
+| `nonce` | 5 |
+| `valid_until` | 1700000000 |
+| Accounts | 32 bytes of `0x01` with flags `0x03`, then 32 bytes of `0x02` with flags `0x00` |
+| Instruction data prefix | `07 08 09` |
+| Challenge | `qEny_XD7573kxUwJDfWjQS52w0A-NxIvHD1D5SaXR28` |
+
+### Client
+
+A client approves an instruction with a passkey as follows:
+
+1. Reads the cluster time, the `unix_timestamp` of the `Clock` sysvar
+   or the `getBlockTime` of a recent slot, rather than the device's
+   clock. Picks `valid_until`, at most `MAX_APPROVAL_AGE`, 600 seconds,
+   ahead of the cluster time when the instruction will run, and
+   computes the challenge.
+2. Requests an assertion with the challenge's 32 byte digest as the
+   WebAuthn challenge. The browser places its base64url encoding in the
+   client data. Requesting user verification is recommended; see
+   [Security](security.md#trust-assumptions).
+3. Converts the assertion's signature, which WebAuthn encodes for ES256
+   as an ASN.1 DER sequence of two integers, to the raw 64 bytes
+   `r || s`, each a 32 byte big endian integer padded with leading
+   zeros. The precompile needs `s` in the lower half of the curve order
+   `n`, so a client then replaces a higher `s` with `n - s`.
+4. Builds the message `authenticator_data || sha256(client_data_json)`,
+   exactly the bytes the passkey signed, and a secp256r1 instruction,
+   with no accounts, that verifies the signature of the message by the
+   passkey's compressed public key:
+
+   ```text
+   offset  size  field
+   0       1     number of signatures, 1
+   1       1     padding, 0
+   2       2     signature offset, 16
+   4       2     signature instruction index
+   6       2     public key offset, 80
+   8       2     public key instruction index
+   10      2     message offset, 113
+   12      2     message size
+   14      2     message instruction index
+   16      64    signature, r || s
+   80      33    compressed public key
+   113     n     message
+   ```
+
+   The seven offsets are little endian `u16`. Each instruction index is
+   `u16::MAX`, meaning the secp256r1 instruction itself, or its own index
+   in the transaction. `u16::MAX` is preferred: the instruction then
+   stays valid wherever it moves in the transaction, for example when a
+   wallet adds compute budget instructions before it. Only the
+   approval's `precompile_index` must then follow it, and the challenge
+   does not cover the `passkeys` argument that holds it.
+5. Replaces the empty `passkeys` argument with the borsh encoding of the
+   approvals, a little endian `u32` count followed by each
+   `PasskeyApproval`, whose fields are, in order:
+
+   ```text
+   client_data_json    Vec<u8>   little endian u32 length, then the
+                                 client data bytes exactly as signed
+   precompile_index    u8        index in the transaction of its
+                                 secp256r1 instruction
+   valid_until         i64       little endian unix timestamp
+   ```
+
+   The approval carries neither the public key nor the authenticator
+   data: the program takes the key from the secp256r1 instruction, which
+   identifies the approving device, and the authenticator data from its
+   message, all but the last 32 bytes.
+
+Two instructions approved by passkeys in one transaction on the same
+account are approved at consecutive nonces: the first at the account's
+nonce `n` and the second at `n + 1`, since the first raises it. Each has
+its own secp256r1 instruction.
+
+### Client vector
+
+`withdraw_sol_approval_matches_client_vector` in
+[passkeys.rs](../programs/account_custody/tests/passkeys.rs) builds a
+passkey approval of a real `withdraw_sol`, checks every value below and
+sends it. The passkey alone approves, so all three device slots are
+absent, and a relayer that is not in the instruction pays the fee.
+
+| Input | Value |
+| --- | --- |
+| Program id | `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH` |
+| Passkey key | `0245fad80a02a34e942bd7ee77715d42a6de633a916747f7f076e577a2109792e0` |
+| `CustodyAccount` key | `HrBsT8Q4bub8jFBVccc4PLCCLDzKcBnUrc6Kw139WoRr` |
+| `nonce` | 0 |
+| Cluster time | 1700000000 |
+| `valid_until` | 1700000120 |
+| Action | Withdraw 10000000 lamports to `GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq`, 32 bytes of `0x04` |
+
+The accounts, in order, with their flags:
+
+| Account | Key | Flags |
+| --- | --- | --- |
+| `device` | `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`, absent | `0x00` |
+| `second_device` | `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`, absent | `0x00` |
+| `third_device` | `CcG6jJHBxDhy2VmHBCyM2LQVobA4vCUNyaZbefLZEXdH`, absent | `0x00` |
+| `account` | `HrBsT8Q4bub8jFBVccc4PLCCLDzKcBnUrc6Kw139WoRr` | `0x02` |
+| `vault` | `AwnL83MbKYfA23LHEXTfWoHLsZ1HJsMHr2Mcgwg4hbV7` | `0x02` |
+| `destination` | `GgBaCs3NCBuZN12kCJgAW63ydqohFkHEdfdEXBPzLHq` | `0x02` |
+| `system_program` | `11111111111111111111111111111111` | `0x00` |
+| `instructions_sysvar` | `Sysvar1nstructions1111111111111111111111111` | `0x00` |
+
+The instruction data prefix is the discriminator `91834a8841892a26`,
+the first 8 bytes of `sha256("global:withdraw_sol")`, then the amount
+as a little endian `u64`, `8096980000000000`. The assertion's values:
+
+| Value | Bytes |
+| --- | --- |
+| Challenge | `jYC4ulVuNrr67mr1lUuWwc3ssd0oCzJBwYN5QGnDT-c` |
+| Authenticator data | `eca1ab56a47b16311220e4d86e60348b492f7cb46895290e176e70359742e41c0100000001`: the SHA-256 of the relying party id `wallet.example.com`, the user present flag and a signature counter of 1 |
+| Client data | `{"type":"webauthn.get","challenge":"jYC4ulVuNrr67mr1lUuWwc3ssd0oCzJBwYN5QGnDT-c","origin":"https://wallet.example.com","crossOrigin":false}` |
+| Signed message | `eca1ab56a47b16311220e4d86e60348b492f7cb46895290e176e70359742e41c01000000013175013a6aa4db95428fb8ee1caa9f159ca6e4dcaacbae439faf5ed9ed77ab70` |
+
+The passkey's key is derived from a fixed test secret and ECDSA signing
+is deterministic, so the signature and the secp256r1 instruction are
+fixed too. The approval sits at `precompile_index` 0 with `valid_until`
+1700000120. The transaction is the secp256r1 instruction followed by the
+`withdraw_sol` instruction:
+
+| Value | Bytes |
+| --- | --- |
+| Instruction data | `91834a8841892a268096980000000000`, the prefix, then `01000000`, one approval, then `8b000000`, the 139 byte client data length, the client data, `00`, the precompile index, and `78f1536500000000`, `valid_until` |
+| Secp256r1 instruction data | `01001000ffff5000ffff71004500ffff`, one signature with offsets 16, 80 and 113, a 69 byte message and every index `u16::MAX`, then the signature `39e294d66560250721e568b8036f0de9383f5b6d5e095f7c97b963b00a5112aa0093c6731cea2061fc91b6767dfe7feeae3123b07a1f6c2275d7626a5e4204b5`, the key and the signed message |
+
+### Checks
+
+`approval::approve` first refuses more than `MAX_PASSKEYS` approvals
+(`TooManyPasskeys`). For the passkey approvals of an instruction, the
+program then reads the instruction itself and each secp256r1 instruction
+through the instructions sysvar, and checks, in this order:
+
+1. The program runs at the transaction's top level: the runtime's stack
+   height is `TRANSACTION_LEVEL_STACK_HEIGHT`, so no program called it
+   (`PasskeyNotTopLevel`).
+2. The instruction the instructions sysvar shows as current belongs to
+   this program (`PasskeyNotTopLevel`).
+
+Then for each approval:
+
+3. `valid_until` has not passed: the cluster clock's unix timestamp is
+   at most `valid_until` (`PasskeyExpired`).
+4. `valid_until` is at most `MAX_APPROVAL_AGE`, 600 seconds, ahead of
+   the cluster clock (`PasskeyValidityTooLong`).
+5. The instruction data ends with the borsh encoding of the `passkeys`
+   it carries (`PasskeyChallengeMismatch`). The challenge is computed
+   from what precedes it.
+6. The instruction at `precompile_index` exists and belongs to the
+   secp256r1 program (`PasskeyPrecompileMissing`). It may come before or
+   after the approved instruction.
+7. Its data verifies exactly one signature, and the signature, the key
+   and the message offsets each name the `u16::MAX` instruction index,
+   which means the instruction itself, or its own index, and the key and
+   the message lie within its data (`PasskeyPrecompileInvalid`). Offsets
+   into another instruction are refused, since the program reads the key
+   and the message only from this one.
+8. The last 32 bytes of the verified message are
+   `sha256(client_data_json)` (`PasskeyMessageMismatch`). The bytes
+   before them are the authenticator data.
+9. The authenticator data holds at least 37 bytes and its flags byte, at
+   offset 32, has the user present bit, `0x01`, set
+   (`PasskeyUserNotPresent`).
+10. `client_data_json` has a `type` of `webauthn.get`
+    (`PasskeyClientDataInvalid`).
+11. Its `challenge` is the challenge above (`PasskeyChallengeMismatch`).
+
+The verified key is the approving device, which `approval::approve` then
+looks up among the account's devices (`NotDevice`). The runtime itself
+refuses the transaction when a secp256r1 instruction holds a signature
+that does not verify, so the key, the authenticator data and the client
+data hash the program reads are the ones the passkey signed.
+
+The client data is read with a strict minimal reader rather than a full
+JSON parser, and only its `type` and `challenge` fields are read. Each
+must appear exactly once in the form `"name":"`, with no whitespace,
+right after `{` or `,`, and its value runs to the next `"` and must
+hold no backslash. A field that is missing, repeated, spaced or
+escaped is refused as ambiguous (`PasskeyClientDataInvalid`). Browsers
+serialize these fields in this form. The rest of the client data,
+including its other fields and whether it is valid JSON, is not checked,
+nor are the relying party id hash, the origin and the user verified
+flag.
+
+A passkey approval is valid at one nonce and until its `valid_until`.
+The nonce rises once per instruction that carries a passkey approval, so
+a replayed approval, or any other one signed for the same nonce, no
+longer matches the challenge: landing any instruction approved by a
+passkey voids every pending approval of the account. An approval whose
+transaction failed stays valid until its `valid_until`, at most 600
+seconds after it was made, and is refused after that
+(`PasskeyExpired`). The 600 seconds leave a client time to gather other
+devices' signatures and resend a transaction whose blockhash expired,
+while a stale approval soon dies. The cluster clock can lag wall time,
+so a client keeps a margin. Approvals by `Ed25519` signers leave the
+nonce unchanged.
+
+### Transaction size
+
+A transaction holds at most 1232 bytes, `PACKET_DATA_SIZE`. A passkey
+approval is large. With Chrome's client data, which may add an
+`other_keys_can_be_added_here` field of about 100 bytes, it takes about
+260 bytes of instruction data, and its secp256r1 instruction, with the
+signature, the key and the signed message, about 220 more. An
+instruction carries at most one (`MAX_PASSKEYS`). A grant lists
+recipients or programs, never both (`RecipientsNeedTransferGrant`), so
+the longer list bounds its size.
+
+The fee payer must be a funded key. A device key on a hardware wallet
+often holds no SOL, and a quorum whose devices hold none needs a relayer
+to pay, which adds 96 bytes, its signature and key.
+
+#### Legacy transactions
+
+`browser_quorum_fits_legacy_transaction` in
+[passkeys.rs](../programs/account_custody/tests/passkeys.rs) measures
+each instruction that needs the threshold, with its largest arguments,
+as a legacy transaction approved by the costliest quorum of the highest
+threshold, two `Ed25519` signers and one passkey, under browser
+conditions: the first signer pays the fee, the origin is
+`https://wallet.example.com`, 26 characters, the assertion is not made
+in a cross origin frame, the client data has Chrome's extra field, the
+authenticator data is 37 bytes with no extensions, and the transaction
+has no compute budget instructions and no transfer hook accounts.
+
+| Instruction | Largest arguments | Bytes | Left |
+| --- | --- | --- | --- |
+| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1101 | 131 |
+| `withdraw_sol` | | 933 | 299 |
+| `withdraw_token` | | 999 | 233 |
+| `issue_grant` | A token mint and 4 recipients, or 4 programs | 1126 | 106 |
+| `renew_grant` | 4 recipients, or 4 programs | 1027 | 205 |
+| `fund_grant` | | 1132 | 100 |
+| `device_call` | An empty call | 904 | 328 |
+
+A legacy transaction fits only while what the following add stays
+within what is left:
+
+| Condition | Bytes added |
+| --- | --- |
+| A longer origin | 1 per character beyond 26. An Android app's origin, `android:apk-key-hash:` and 43 characters, adds 38 |
+| A cross origin frame | 14 plus the length of `topOrigin`, for `"crossOrigin":true` and the `topOrigin` field |
+| Authenticator extensions | 1 per byte, in the signed message |
+| Compute unit limit and price instructions | 52 |
+| A fee payer that is not a signing device | 96 |
+| An account new to the transaction, such as a transfer hook account or an account of a called instruction | 33. The test transfer hook's 3 accounts add 99 |
+
+So `fund_grant` and `issue_grant` with their largest arguments leave 100
+and 106 bytes under browser conditions. A relayer alone nearly takes
+them, and a relayer with compute budget instructions, an Android app
+origin or the test transfer hook's accounts exceeds them.
+
+#### Version 0 transactions
+
+Clients should send passkey approvals as version 0 transactions with an
+address lookup table that holds the account's static keys: the
+instructions sysvar, the account and its vault, the grants and grant
+vaults, the mints and token accounts, the system, token and associated
+token programs, and transfer hook and called accounts. The transaction
+still lists the signers, the fee payer and the programs it invokes
+directly, this program, the secp256r1 program and the compute budget
+program, since a lookup table can hold none of them. An account loaded
+from a table takes 2 bytes instead of 33, and each table 34 bytes. The
+challenge is the same as for a legacy transaction, since the
+instructions sysvar shows the resolved keys and flags.
+
+`worst_case_quorum_runs_in_v0_transaction_with_lookup_table` in
+[passkeys.rs](../programs/account_custody/tests/passkeys.rs) runs each
+instruction that needs the threshold with its largest arguments under
+two realistic worst cases. A native app does not run in a frame, so an
+app origin and a cross origin frame do not occur together:
+
+- Android app: an Android app origin of 64 characters, `crossOrigin`
+  false and no `topOrigin`.
+- Cross origin frame: a web origin of 64 characters, `crossOrigin` true
+  and a `topOrigin` of 64 characters.
+
+Both have two `Ed25519` signers and one passkey, Chrome's extra field,
+16 bytes of authenticator extensions, compute unit limit and price
+instructions, the test transfer hook's accounts for `withdraw_token` and
+`fund_grant`, and for `device_call` a system transfer from the grant
+vault. The test records the size of each transaction as a legacy and as
+a version 0 transaction with a lookup table, paid by the first `Ed25519`
+signer or by a relayer. Sizes above 1232 bytes are marked with `*`.
+
+Android app:
+
+| Instruction | Largest arguments | Legacy, device pays | Version 0, device pays | Legacy, relayer pays | Version 0, relayer pays |
+| --- | --- | --- | --- | --- | --- |
+| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1207 | 1181 | 1303 * | 1277 * |
+| `withdraw_sol` | | 1039 | 920 | 1135 | 1016 |
+| `withdraw_token` | 3 transfer hook accounts | 1204 | 930 | 1300 * | 1026 |
+| `issue_grant` | A token mint and 4 recipients, or 4 programs | 1232 | 1144 | 1328 * | 1240 * |
+| `renew_grant` | 4 recipients, or 4 programs | 1133 | 1076 | 1229 | 1172 |
+| `fund_grant` | 3 transfer hook accounts | 1337 * | 939 | 1433 * | 1035 |
+| `device_call` | A system transfer | 1056 | 937 | 1152 | 1033 |
+
+Cross origin frame:
+
+| Instruction | Largest arguments | Legacy, device pays | Version 0, device pays | Legacy, relayer pays | Version 0, relayer pays |
+| --- | --- | --- | --- | --- | --- |
+| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1285 * | 1259 * | 1381 * | 1355 * |
+| `withdraw_sol` | | 1117 | 998 | 1213 | 1094 |
+| `withdraw_token` | 3 transfer hook accounts | 1282 * | 1008 | 1378 * | 1104 |
+| `issue_grant` | A token mint and 4 recipients, or 4 programs | 1310 * | 1222 | 1406 * | 1318 * |
+| `renew_grant` | 4 recipients, or 4 programs | 1211 | 1154 | 1307 * | 1250 * |
+| `fund_grant` | 3 transfer hook accounts | 1415 * | 1017 | 1511 * | 1113 |
+| `device_call` | A system transfer | 1134 | 1015 | 1230 | 1111 |
+
+As version 0 transactions, `withdraw_sol`, `withdraw_token`,
+`fund_grant` and `device_call` fit both worst cases with either fee
+payer, with at least 119 bytes left for further transfer hook accounts
+or accounts of the called instruction, at 2 bytes each.
+
+Six version 0 transactions do not fit. Their size is in their arguments
+and the approval, which a lookup table does not shrink. A client fits
+them by leaving out the compute budget instructions, which saves 52
+bytes, by having a device pay, which saves 96, or by a shorter list:
+each recipient or program less saves 32 bytes, each passkey device less
+34 and each `Ed25519` device less 33.
+
+| Case | Fee payer | Instruction and list | Version 0 | Over | What fits |
+| --- | --- | --- | --- | --- | --- |
+| Android app | Relayer | `set_devices` of 8 devices | 1277 | 45 | No compute budget instructions, 1225; a device pays, 1181; or 2 devices less |
+| Android app | Relayer | `issue_grant` of 4 recipients or programs | 1240 | 8 | No compute budget instructions, 1188; a device pays, 1144; or 3 entries, 1208 |
+| Cross origin frame | Device | `set_devices` of 8 devices | 1259 | 27 | No compute budget instructions, 1207; or 7 devices |
+| Cross origin frame | Relayer | `set_devices` of 8 devices | 1355 | 123 | A device pays and no compute budget instructions, 1207; 4 devices, 1219; or no compute budget instructions and 5 devices |
+| Cross origin frame | Relayer | `issue_grant` of 4 recipients or programs | 1318 | 86 | A device pays, 1222; no compute budget instructions and 2 entries, 1202; or 1 entry, 1222 |
+| Cross origin frame | Relayer | `renew_grant` of 4 recipients or programs | 1250 | 18 | No compute budget instructions, 1198; a device pays, 1154; or 3 entries, 1218 |
+
+Every other instruction and fee payer fits both worst cases as a
+version 0 transaction, and every instruction fits with smaller lists.
+
+No combination locks an account. The approval's cost depends only on
+the quorum, at most two `Ed25519` signers and one passkey, and not on
+the account's current devices, while `set_devices`'s own size depends on
+the new list the devices choose. From a maximal account, 2 `Ed25519` and
+6 passkey devices with a threshold of 3, approved by that quorum under
+either worst case, `set_devices` lowers the threshold to 1 keeping all 8
+devices when a device pays and the compute budget instructions are left
+out, at 1129 and 1207 bytes, and shrinks the list to 4 devices keeping
+the threshold with a relayer and the compute budget instructions, at
+1141 and 1219 bytes. A smaller quorum needs fewer bytes. Test:
+`quorum_lowers_threshold_or_shrinks_maximal_device_list_in_one_transaction`
+in [passkeys.rs](../programs/account_custody/tests/passkeys.rs).
 
 ## Calls
 
@@ -175,8 +627,9 @@ what the grant vault holds. A position a call opens in another program
 belongs to that grant vault, and no other grant can sign for it.
 
 `device_call` checks only the device approvals, as listed in
-[Approvals](#approvals), and that the target is executable. It applies
-no cap, so the devices can unwind what an agent opened.
+[Approvals](#approvals), and that the target is executable and is not
+this program (`CallToSelf`). It applies no cap, so the devices can
+unwind what an agent opened.
 
 `call_with_grant` checks, in this order:
 
@@ -224,11 +677,13 @@ come in offset tokens that go out within the same call, but never raise
 `remaining`. A call with no net outflow is allowed and changes nothing.
 A net outflow above zero must be at most `per_call_cap`
 (`PerCallCapExceeded`) and at most `remaining` (`CapExceeded`), and
-lowers `remaining`. Recipients do not apply to calls. Any failure
+lowers `remaining`. A call grant lists no recipients. Any failure
 reverts the whole call.
 
 The target cannot call back into this program: the runtime refuses
-reentry into a program already on the call stack.
+reentry into a program already on the call stack. The runtime does let
+a program call itself, so `device_call` refuses this program as its
+target, and a grant can never list it.
 
 ## Periodic reset
 
@@ -370,5 +825,4 @@ What is dropped, and why:
   input to an agent spend of the same UTxO. A Solana transaction writes
   to accounts instead of consuming UTxOs, so none are needed.
 
-The program leaves out confidential transfers, passkey (secp256r1)
-devices and staking.
+The program leaves out confidential transfers and staking.

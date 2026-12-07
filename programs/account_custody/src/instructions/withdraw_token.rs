@@ -4,9 +4,10 @@ use anchor_lang::prelude::*;
 use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
+    passkey::PasskeyApproval,
     state::CustodyAccount,
     vault::{transfer_tokens, vault_seeds},
 };
@@ -16,22 +17,21 @@ use crate::{
 /// For a mint with a transfer hook, the remaining accounts hold the hook
 /// program, its validation account and the extra accounts it lists.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct WithdrawToken<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
     pub third_device: Option<Signer<'info>>,
     /// The account that owns the vault.
     #[account(
+        mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The account vault, authority of the source token account.
@@ -58,14 +58,31 @@ pub struct WithdrawToken<'info> {
     pub destination: InterfaceAccount<'info, TokenAccount>,
     /// SPL Token or Token-2022, the token program of the mint, used for the transfer.
     pub token_program: Interface<'info, TokenInterface>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Transfers `amount` tokens from the vault token account to the destination.
+///
+/// `passkeys` holds the passkey approvals, empty when none.
 pub fn handle_withdraw_token<'info>(
     ctx: Context<'info, WithdrawToken<'info>>,
     amount: u64,
+    passkeys: Vec<PasskeyApproval>,
 ) -> Result<()> {
-    let accounts = &ctx.accounts;
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
     let account_key = accounts.account.key();
     transfer_tokens(
         &accounts.token_program,

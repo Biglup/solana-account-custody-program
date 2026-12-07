@@ -96,10 +96,54 @@ pub enum CustodyError {
     /// The grant period is negative, or above zero and shorter than the minimum.
     #[msg("Period must be zero or at least 60 seconds")]
     InvalidPeriod,
-    /// The threshold is zero, above the number of devices or above the maximum.
-    #[msg("Threshold must be 1 to the number of devices, at most 3")]
+    /// The threshold is zero or above the approvals the devices can give.
+    #[msg("Threshold must be 1 to the approvals the devices can give")]
     InvalidThreshold,
     /// Fewer distinct devices signed than the account's threshold.
     #[msg("Not enough device approvals")]
     NotEnoughApprovals,
+    /// A passkey approval was given while the program does not run at the
+    /// transaction's top level, or while the current instruction of the
+    /// transaction is not one of this program.
+    #[msg("Passkey approvals need a top level instruction")]
+    PasskeyNotTopLevel,
+    /// A passkey approval points at an instruction that is missing or is not
+    /// a secp256r1 signature verification.
+    #[msg("Passkey approval needs a secp256r1 instruction")]
+    PasskeyPrecompileMissing,
+    /// The secp256r1 instruction does not verify exactly one signature with
+    /// its signature, key and message in its own data.
+    #[msg("Secp256r1 instruction must verify one signature from its own data")]
+    PasskeyPrecompileInvalid,
+    /// The secp256r1 instruction verifies a message that does not end with
+    /// the hash of the client data.
+    #[msg("Secp256r1 instruction verifies a different message")]
+    PasskeyMessageMismatch,
+    /// The authenticator data is too short or its user present flag is unset.
+    #[msg("Authenticator data must have the user present flag")]
+    PasskeyUserNotPresent,
+    /// The client data has no single unambiguous `type` of `webauthn.get` or
+    /// no single unambiguous `challenge`.
+    #[msg("Client data must hold one webauthn.get type and one challenge")]
+    PasskeyClientDataInvalid,
+    /// The challenge of the client data is not the challenge of this
+    /// instruction, account and nonce.
+    #[msg("Passkey challenge does not match this instruction")]
+    PasskeyChallengeMismatch,
+    /// The instruction carries more passkey approvals than allowed.
+    #[msg("Too many passkey approvals")]
+    TooManyPasskeys,
+    /// The `valid_until` of a passkey approval has passed.
+    #[msg("Passkey approval has expired")]
+    PasskeyExpired,
+    /// The `valid_until` of a passkey approval is further ahead than the
+    /// longest validity allowed.
+    #[msg("Passkey approval is valid for too long")]
+    PasskeyValidityTooLong,
+    /// A device call targets this program.
+    #[msg("A device call cannot call this program")]
+    CallToSelf,
+    /// A grant lists both recipients and programs to call.
+    #[msg("Only a transfer grant can list recipients")]
+    RecipientsNeedTransferGrant,
 }

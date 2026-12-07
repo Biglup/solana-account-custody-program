@@ -3,31 +3,30 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    approval::approvers,
+    approval::{approve, Quorum},
     constants::{ACCOUNT_SEED, VAULT_SEED},
-    errors::CustodyError,
+    passkey::PasskeyApproval,
     state::CustodyAccount,
     vault::{transfer_sol, vault_seeds},
 };
 
 /// Accounts of the `withdraw_sol` instruction.
 ///
-/// The device, the second device and the third device must include the
-/// account's threshold of distinct devices.
+/// The device signers and the passkey approvals must give the account's
+/// threshold of distinct devices, as checked by [`approve`].
 #[derive(Accounts)]
 pub struct WithdrawSol<'info> {
-    /// A device of the account.
-    pub device: Signer<'info>,
+    /// A device approving the instruction, or none.
+    pub device: Option<Signer<'info>>,
     /// Another device approving the instruction, or none.
     pub second_device: Option<Signer<'info>>,
     /// A third device approving the instruction, or none.
     pub third_device: Option<Signer<'info>>,
     /// The account that owns the vault.
     #[account(
+        mut,
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
-        bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
-        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
+        bump = account.bump
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The account vault the SOL leaves from.
@@ -42,15 +41,36 @@ pub struct WithdrawSol<'info> {
     pub destination: UncheckedAccount<'info>,
     /// System program, used for the transfer.
     pub system_program: Program<'info, System>,
+    /// CHECK: The instructions sysvar, read to verify passkey approvals.
+    #[account(address = solana_instructions_sysvar::ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
 }
 
 /// Transfers `amount` lamports from the vault to the destination.
-pub fn handle_withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
-    let account_key = ctx.accounts.account.key();
+///
+/// `passkeys` holds the passkey approvals, empty when none.
+pub fn handle_withdraw_sol(
+    ctx: Context<WithdrawSol>,
+    amount: u64,
+    passkeys: Vec<PasskeyApproval>,
+) -> Result<()> {
+    let accounts = &mut *ctx.accounts;
+    approve(
+        &mut accounts.account,
+        &[
+            &accounts.device,
+            &accounts.second_device,
+            &accounts.third_device,
+        ],
+        &accounts.instructions_sysvar,
+        &passkeys,
+        Quorum::Threshold,
+    )?;
+    let account_key = accounts.account.key();
     transfer_sol(
-        &ctx.accounts.vault,
-        &ctx.accounts.destination,
-        &vault_seeds(&account_key, &ctx.accounts.account.vault_bump),
+        &accounts.vault,
+        &accounts.destination,
+        &vault_seeds(&account_key, &accounts.account.vault_bump),
         amount,
     )
 }

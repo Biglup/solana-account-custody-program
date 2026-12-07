@@ -11,7 +11,7 @@ use crate::{
 /// Accounts of the `close_grant` instruction.
 #[derive(Accounts)]
 pub struct CloseGrant<'info> {
-    /// A device of the account.
+    /// Any one device of the account, whatever the threshold.
     pub device: Signer<'info>,
     /// The account the grant belongs to.
     #[account(

@@ -96,4 +96,10 @@ pub enum CustodyError {
     /// The grant period is negative, or above zero and shorter than the minimum.
     #[msg("Period must be zero or at least 60 seconds")]
     InvalidPeriod,
+    /// The threshold is zero, above the number of devices or above the maximum.
+    #[msg("Threshold must be 1 to the number of devices, at most 3")]
+    InvalidThreshold,
+    /// Fewer distinct devices signed than the account's threshold.
+    #[msg("Not enough device approvals")]
+    NotEnoughApprovals,
 }

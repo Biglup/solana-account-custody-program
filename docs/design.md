@@ -14,7 +14,7 @@ why calls are signed by grant vaults in
 
 | Account | Kind | Holds |
 | --- | --- | --- |
-| `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `generation`, `next_grant_id`, its bump and the vault bump |
+| `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `threshold`, `generation`, `next_grant_id`, its bump and the vault bump |
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
 | `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `cap`, `remaining`, `period`, `last_reset`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | Associated token account of SPL Token or Token-2022 | The tokens of one mint |
@@ -62,23 +62,29 @@ the canonical bump.
 After creation, every instruction checks the `CustodyAccount` against
 its seeds and stored bump. Every instruction that names the vault
 checks it against the account's vault seeds and stored vault bump.
+"Threshold" in the table means the approvals described in
+[Approvals](#approvals).
 
 | Instruction | Signers | Checks | Effect |
 | --- | --- | --- | --- |
-| `create_account` | Owner, payer | 1 to 8 distinct devices; the owner is among them; no account yet at the owner's address | Creates the account at generation 0 and grant id 0 |
-| `set_devices` | Device | Signer is a device; 1 to 8 distinct devices | Replaces the device list |
-| `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
-| `withdraw_token` | Device | Signer is a device; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
-| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; period 0 or at least 60 seconds; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation with `remaining` equal to `cap` and `last_reset` set to now, and raises `next_grant_id` |
-| `renew_grant` | Device | Signer is a device; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `cap`, `period`, `expires_at`, `recipients` and `programs`, sets `remaining` to the new cap and `last_reset` to now |
+| `create_account` | Owner, payer | 1 to 8 distinct devices; the owner is among them; a threshold of 1 to the number of devices, at most 3; no account yet at the owner's address | Creates the account with the threshold at generation 0 and grant id 0 |
+| `set_devices` | Device, approving devices | Signer is a device; threshold; 1 to 8 distinct devices; a threshold of 1 to the number of new devices, at most 3 | Replaces the device list and the threshold |
+| `withdraw_sol` | Device, approving devices | Signer is a device; threshold | Transfers lamports from the vault to any address |
+| `withdraw_token` | Device, approving devices | Signer is a device; threshold; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint | Transfers tokens to the destination |
+| `issue_grant` | Device, approving devices, payer | Signer is a device; threshold; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; period 0 or at least 60 seconds; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation with `remaining` equal to `cap` and `last_reset` set to now, and raises `next_grant_id` |
+| `renew_grant` | Device, approving devices | Signer is a device; threshold; the grant's `account` is this account; the grant's generation equals the account's (`GrantDead`); the new program list is empty exactly when the grant's is (`GrantKindChanged`); the issue rules on the new terms | Replaces `per_call_cap`, `cap`, `period`, `expires_at`, `recipients` and `programs`, sets `remaining` to the new cap and `last_reset` to now |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for SOL; destination is a system account; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers lamports to the destination |
 | `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is a transfer grant; the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination has the same mint; the spend rules | Refills the grant when a period has passed, lowers `remaining` and transfers tokens to the destination |
 | `call_with_grant` | Grantee | See [Calls](#calls) | Refills the grant when a period has passed, calls the target with the grant vault as signer and lowers `remaining` by the net outflow of the grant's mint |
-| `fund_grant` | Device, payer | Signer is a device; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
+| `fund_grant` | Device, approving devices, payer | Signer is a device; threshold; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
 | `sweep_grant_vault` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
-| `device_call` | Device | Signer is a device; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
+| `device_call` | Device, approving devices | Signer is a device; threshold; the grant vault derives from this account and the given grant id; the target is executable | Calls the target with the grant vault as signer. No cap applies |
+
+`close_grant`, `revoke_all_grants` and `sweep_grant_vault` need one
+device whatever the threshold, so stopping agents and returning a grant
+vault's funds to the vault never wait for a quorum.
 
 `issue_grant` and `renew_grant` check the new terms with the same rules,
 `Grant::check_terms`, in this order: both caps greater than zero and the
@@ -133,6 +139,32 @@ called by Token-2022, not by this program; see
 grant vault signs only `sweep_grant_vault` transfers and closes, and the
 calls.
 
+## Approvals
+
+`set_devices`, `withdraw_sol`, `withdraw_token`, `issue_grant`,
+`renew_grant`, `fund_grant` and `device_call` take three device
+accounts: the `device` signer, then two optional signers,
+`second_device` and `third_device`. A client leaves an optional signer
+out by passing the program id in its place, Anchor's encoding of an
+absent optional account. The checks are, in this order:
+
+1. The `device` signer is a device of the account (`NotDevice`).
+2. `CustodyAccount::approvals` counts the devices of the account found
+   among the three signers. Each device counts once, so a key passed in
+   two slots counts once, and a signer that is not a device counts for
+   nothing.
+3. The count is at least the account's `threshold`
+   (`NotEnoughApprovals`).
+
+Approvals never come from the remaining accounts. `withdraw_token` and
+`fund_grant` forward them to a transfer hook and `device_call` to the
+called program, so an account there carries no authority over the
+custody account. With three device slots, an instruction counts at most
+three approvals, so `threshold` is 1 to the number of devices and at
+most `MAX_THRESHOLD`, 3. `create_account` and `set_devices` refuse any
+other value (`InvalidThreshold`). `set_devices` is approved under the
+current devices and threshold and sets the new ones.
+
 ## Calls
 
 `call_with_grant` and `device_call` forward their remaining accounts, in
@@ -142,9 +174,9 @@ vault seeds. Neither ever signs with the vault, so a call reaches only
 what the grant vault holds. A position a call opens in another program
 belongs to that grant vault, and no other grant can sign for it.
 
-`device_call` checks only that the signer is a device and that the
-target is executable. It applies no cap, so a device can unwind what an
-agent opened.
+`device_call` checks only the device approvals, as listed in
+[Approvals](#approvals), and that the target is executable. It applies
+no cap, so the devices can unwind what an agent opened.
 
 `call_with_grant` checks, in this order:
 
@@ -236,10 +268,10 @@ Token-2022. `sweep_grant_vault` needs a grant vault token account to
 close, and needs the vault's associated token account for the mint to
 exist; it does not create it. Anything else a grant vault holds, such
 as lamports when it has no token account left or a position in another
-program, a device moves with `device_call`.
+program, the threshold of devices moves with `device_call`.
 
 Anyone can send tokens or lamports to a grant vault. Tokens of the
-grant's mint sent there can be used by its agent as if a device had
+grant's mint sent there can be used by its agent as if the devices had
 funded them.
 
 ## Token programs

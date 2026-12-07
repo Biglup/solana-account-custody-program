@@ -22,8 +22,10 @@ The program solves both problems on chain:
 
 - The **vault** address never changes. Funds stay there while the user
   adds and removes **devices**.
-- Any device has full authority over the account. Losing one device
-  costs nothing while another remains.
+- The account needs a **threshold** of its devices, 1 to 3, to approve
+  each sensitive action, such as a withdrawal or a new grant. Any one
+  device can still stop agents and recover a grant vault's funds.
+  Losing a device costs nothing while the threshold of devices remains.
 - An **agent** holds a **grant**: a permission for one grantee key to
   move one asset, bounded by caps, an expiry and a recipient list. A
   grant with a period refills its cap every period, for a daily or
@@ -42,16 +44,26 @@ The program solves both problems on chain:
 | --- | --- |
 | Create the account | The owner key, which must be one of the initial devices |
 | Deposit SOL or tokens of SPL Token or Token-2022 to the vault | Anyone |
-| Withdraw SOL or tokens to any destination | Any device |
-| Replace the device list | Any device |
-| Issue, renew or close a grant, revoke every grant | Any device |
-| Fund or sweep a grant vault, call any program with a grant vault as signer | Any device |
+| Withdraw SOL or tokens to any destination | The threshold of devices |
+| Replace the device list and the threshold | The threshold of devices |
+| Issue or renew a grant | The threshold of devices |
+| Fund a grant vault, call any program with a grant vault as signer | The threshold of devices |
+| Close a grant, revoke every grant, sweep a grant vault back to the vault | Any one device, whatever the threshold |
 | Spend under a transfer grant, or call under a call grant, within its bounds | The grantee of that grant |
 | Pay the rent of a new account, grant or grant vault token account, or a transaction fee | Any payer, which gains no authority |
 | Read an account's state and grants | Anyone |
 
+The **threshold** is the number of distinct devices that must sign a
+sensitive instruction. An instruction carries its device and up to two
+more approving devices, so the threshold is at most 3. A key that signs
+twice counts once, and a signer that is not a device counts for nothing.
+Closing a grant, revoking every grant and sweeping a grant vault need
+one device, so stopping agents and returning a grant vault's funds to
+the vault never waits for a quorum.
+
 The **owner** is the key the account address is derived from. After
-creation it is one device like any other, and a device can remove it.
+creation it is one device like any other, and the threshold of devices
+can remove it.
 
 A **grantee** is a key named in a grant. It holds no other authority. A
 device that is not the grantee cannot spend or call under the grant.
@@ -62,14 +74,14 @@ A grant is a **transfer grant** when its program list is empty and a
 token grant. It calls with `call_with_grant` from its grant vault and
 cannot transfer. Its recipient list does not apply to calls.
 
-To trade SOL, a device issues a call grant for the native mint, wrapped
+To trade SOL, the devices issue a call grant for the native mint, wrapped
 SOL. The vault's associated token account for the native mint must
 exist; anyone can create it with the associated token account program.
-A device sends it lamports with `withdraw_sol`, and anyone then calls
+The devices send it lamports with `withdraw_sol`, and anyone then calls
 SPL Token `SyncNative`, which needs no signer. `fund_grant` then moves
 the wrapped SOL to the grant vault. Swept wrapped SOL returns to that
-token account. To unwrap it, a device withdraws it with `withdraw_token`
-to a token account the device controls and closes that account.
+token account. To unwrap it, the devices withdraw it with
+`withdraw_token` to a token account they control and close that account.
 
 A **payer** signs only to pay. It may differ from the owner, the device
 or the grantee.
@@ -91,9 +103,10 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-- **Issue.** A device creates the grant at the account's next grant id,
-  under the account's current generation, with its full cap remaining
-  and its first period starting at the issue time.
+- **Issue.** The threshold of devices creates the grant at the
+  account's next grant id, under the account's current generation,
+  with its full cap remaining and its first period starting at the
+  issue time.
 - **Spend.** The grantee moves funds out of the vault. Each spend lowers
   the remaining cap by the amount. Only a refill or a renewal raises it.
 - **Refill.** A grant with a period above zero refills its remaining
@@ -102,30 +115,35 @@ stateDiagram-v2
 - **Call.** Under a call grant the grantee calls a listed program with
   the grant vault as signer. Each call lowers the remaining cap by the
   net outflow of the grant's mint from the grant vault.
-- **Renew.** A device gives a live grant, expired or not, new caps, a
-  new period, a new expiry, new recipients and new programs, sets its
-  remaining cap to the new cap and starts a new period at the renewal
-  time. The grant keeps its id, grantee, mint, generation
-  and grant vault, and stays a transfer grant or a call grant. A revoked
-  grant cannot be renewed.
+- **Renew.** The threshold of devices gives a live grant, expired or
+  not, new caps, a new period, a new expiry, new recipients and new
+  programs, sets its remaining cap to the new cap and starts a new
+  period at the renewal time. The grant keeps its id, grantee, mint,
+  generation and grant vault, and stays a transfer grant or a call
+  grant. A revoked grant cannot be renewed.
 - **Live.** A grant is live while its generation equals the account's
   generation. Expiry is a separate rule: a live grant is spendable only
   at or before its `expires_at`.
-- **Revoke.** `revoke_all_grants` raises the account's generation. Every
-  grant issued before it is dead at once, whatever its id.
-- **Close.** `close_grant` deletes one grant, live or not, and moves its
-  rent to the vault. The grant id is never issued again. Its grant vault
-  remains, and devices sweep it with `sweep_grant_vault` or unwind what
-  it holds with `device_call`.
+- **Revoke.** Any one device calls `revoke_all_grants`, which raises
+  the account's generation. Every grant issued before it is dead at
+  once, whatever its id.
+- **Close.** Any one device calls `close_grant`, which deletes one
+  grant, live or not, and moves its rent to the vault. The grant id is
+  never issued again. Its grant vault remains. Any one device sweeps it
+  with `sweep_grant_vault`, and the threshold of devices unwinds what it
+  holds with `device_call`.
 
 To change a grant's grantee or asset, or to turn a transfer grant into
-a call grant or the reverse, a device closes it and issues a new one.
+a call grant or the reverse, one device closes it and the threshold of
+devices issues a new one.
 
 ## Bounds
 
 | Bound | Value |
 | --- | --- |
 | Devices per account | 1 to 8, no duplicates |
+| Threshold | 1 to the number of devices, at most 3. Set at creation and by `set_devices` |
+| Approvals | The distinct devices among the `device`, `second_device` and `third_device` signers of one instruction |
 | Recipients per grant | 0 to 8, no duplicates. An empty list allows any recipient |
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |

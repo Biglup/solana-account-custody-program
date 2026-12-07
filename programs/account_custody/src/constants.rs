@@ -19,6 +19,13 @@ pub const GRANT_VAULT_SEED: &[u8] = b"grant_vault";
 /// Maximum number of device keys an account can hold.
 pub const MAX_DEVICES: usize = 8;
 
+/// Highest threshold an account can set.
+///
+/// An instruction carries at most three device signers, its device and
+/// its optional second and third devices, so no more approvals can be
+/// counted.
+pub const MAX_THRESHOLD: u8 = 3;
+
 /// Maximum number of allowed recipients a grant can list.
 pub const MAX_RECIPIENTS: usize = 8;
 

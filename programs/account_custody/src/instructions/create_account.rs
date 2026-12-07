@@ -29,12 +29,18 @@ pub struct CreateAccount<'info> {
     pub system_program: Program<'info, System>,
 }
 
-/// Initializes the account with `devices`, generation 0 and no grants issued.
+/// Initializes the account with `devices`, `threshold`, generation 0 and no
+/// grants issued.
 ///
 /// The device list must hold 1 to [`MAX_DEVICES`](crate::constants::MAX_DEVICES)
-/// distinct keys and include the owner.
-pub fn handle_create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) -> Result<()> {
-    CustodyAccount::validate_devices(&devices)?;
+/// distinct keys and include the owner, and the threshold must be 1 to the
+/// number of devices, at most [`MAX_THRESHOLD`](crate::constants::MAX_THRESHOLD).
+pub fn handle_create_account(
+    ctx: Context<CreateAccount>,
+    devices: Vec<Pubkey>,
+    threshold: u8,
+) -> Result<()> {
+    CustodyAccount::validate_devices(&devices, threshold)?;
     require!(
         devices.contains(&ctx.accounts.owner.key()),
         CustodyError::OwnerNotDevice
@@ -47,6 +53,7 @@ pub fn handle_create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) 
     ctx.accounts.account.set_inner(CustodyAccount {
         owner: ctx.accounts.owner.key(),
         devices,
+        threshold,
         generation: 0,
         next_grant_id: 0,
         bump: ctx.bumps.account,

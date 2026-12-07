@@ -4,6 +4,7 @@ use anchor_lang::prelude::*;
 use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::{
+    approval::approvers,
     constants::{ACCOUNT_SEED, VAULT_SEED},
     errors::CustodyError,
     state::CustodyAccount,
@@ -14,15 +15,23 @@ use crate::{
 ///
 /// For a mint with a transfer hook, the remaining accounts hold the hook
 /// program, its validation account and the extra accounts it lists.
+///
+/// The device, the second device and the third device must include the
+/// account's threshold of distinct devices.
 #[derive(Accounts)]
 pub struct WithdrawToken<'info> {
     /// A device of the account.
     pub device: Signer<'info>,
+    /// Another device approving the instruction, or none.
+    pub second_device: Option<Signer<'info>>,
+    /// A third device approving the instruction, or none.
+    pub third_device: Option<Signer<'info>>,
     /// The account that owns the vault.
     #[account(
         seeds = [ACCOUNT_SEED, account.owner.as_ref()],
         bump = account.bump,
-        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice
+        constraint = account.is_device(&device.key()) @ CustodyError::NotDevice,
+        constraint = account.is_approved(&approvers(&device, &second_device, &third_device)) @ CustodyError::NotEnoughApprovals
     )]
     pub account: Account<'info, CustodyAccount>,
     /// The account vault, authority of the source token account.

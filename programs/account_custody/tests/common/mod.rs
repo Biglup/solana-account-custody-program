@@ -175,11 +175,12 @@ pub struct Fixture {
     pub vault: Pubkey,
 }
 
-/// Creates an account controlled by its owner and a second device.
+/// Creates an account controlled by its owner and a second device, with a
+/// threshold of 1.
 pub fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
     let owner = funded_keypair(svm);
     let second_device = funded_keypair(svm);
-    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()]);
+    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()], 1);
     let (vault, _) = vault_pda(&address);
     Fixture {
         owner,
@@ -189,8 +190,13 @@ pub fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
     }
 }
 
-/// Builds a `create_account` instruction.
-pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -> Instruction {
+/// Builds a `create_account` instruction for `devices` needing `threshold` of them.
+pub fn create_account_ix(
+    owner: &Pubkey,
+    payer: &Pubkey,
+    devices: Vec<Pubkey>,
+    threshold: u8,
+) -> Instruction {
     program_ix(
         accounts::CreateAccount {
             owner: *owner,
@@ -198,25 +204,39 @@ pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -
             account: account_pda(owner).0,
             system_program: system_program::ID,
         },
-        instruction::CreateAccount { devices },
+        instruction::CreateAccount { devices, threshold },
     )
 }
 
-/// Creates the account of `owner` with `devices`, paid by `owner`.
-pub fn create_account(svm: &mut LiteSVM, owner: &Keypair, devices: Vec<Pubkey>) -> Pubkey {
-    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices);
+/// Creates the account of `owner` with `devices` needing `threshold` of
+/// them, paid by `owner`.
+pub fn create_account(
+    svm: &mut LiteSVM,
+    owner: &Keypair,
+    devices: Vec<Pubkey>,
+    threshold: u8,
+) -> Pubkey {
+    let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices, threshold);
     send(svm, &[ix], owner, &[]).expect("create_account failed");
     account_pda(&owner.pubkey()).0
 }
 
-/// Builds a `set_devices` instruction signed by `device`.
-pub fn set_devices_ix(device: &Pubkey, account: &Pubkey, devices: Vec<Pubkey>) -> Instruction {
+/// Builds a `set_devices` instruction signed by `device` that sets
+/// `devices` and `threshold`.
+pub fn set_devices_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    devices: Vec<Pubkey>,
+    threshold: u8,
+) -> Instruction {
     program_ix(
         accounts::SetDevices {
             device: *device,
+            second_device: None,
+            third_device: None,
             account: *account,
         },
-        instruction::SetDevices { devices },
+        instruction::SetDevices { devices, threshold },
     )
 }
 
@@ -230,6 +250,8 @@ pub fn withdraw_sol_ix(
     program_ix(
         accounts::WithdrawSol {
             device: *device,
+            second_device: None,
+            third_device: None,
             account: *account,
             vault: vault_pda(account).0,
             destination: *destination,
@@ -252,6 +274,8 @@ pub fn withdraw_token_ix(
     program_ix(
         accounts::WithdrawToken {
             device: *device,
+            second_device: None,
+            third_device: None,
             account: *account,
             vault: vault_pda(account).0,
             mint: *mint,
@@ -274,6 +298,8 @@ pub fn issue_grant_ix(
     program_ix(
         accounts::IssueGrant {
             device: *device,
+            second_device: None,
+            third_device: None,
             payer: *payer,
             account: *account,
             grant: grant_pda(account, id).0,
@@ -306,6 +332,8 @@ pub fn renew_grant_ix(
     program_ix(
         accounts::RenewGrant {
             device: *device,
+            second_device: None,
+            third_device: None,
             account: *account,
             grant: *grant,
         },
@@ -420,6 +448,8 @@ pub fn device_call_ix(
     let ix = program_ix(
         accounts::DeviceCall {
             device: *device,
+            second_device: None,
+            third_device: None,
             account: *account,
             grant_vault,
             target_program: inner.program_id,
@@ -449,6 +479,8 @@ pub fn fund_grant_ix(
     program_ix(
         accounts::FundGrant {
             device: *device,
+            second_device: None,
+            third_device: None,
             payer: *payer,
             account: *account,
             vault,
@@ -506,6 +538,15 @@ pub fn revoke_all_grants_ix(device: &Pubkey, account: &Pubkey) -> Instruction {
         },
         instruction::RevokeAllGrants {},
     )
+}
+
+/// Returns `ix`, an instruction that needs the account's threshold, with
+/// `approvers` as its second and third devices, each marked as a signer.
+pub fn with_approvals(mut ix: Instruction, approvers: &[&Pubkey]) -> Instruction {
+    for (meta, approver) in ix.accounts[1..=2].iter_mut().zip(approvers) {
+        *meta = AccountMeta::new_readonly(**approver, true);
+    }
+    ix
 }
 
 /// Reads and deserializes a program account.

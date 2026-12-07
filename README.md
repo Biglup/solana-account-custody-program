@@ -14,14 +14,18 @@ Each user gets one account and one vault. Anyone can deposit SOL or
 tokens of SPL Token or Token-2022 to the vault. The vault address never
 changes while the user adds and removes devices.
 
-Any device has full authority over the account. An agent holds a grant:
+An account needs a threshold of its devices, 1 to 3, to sign each
+sensitive instruction: withdrawals, device changes, issuing and renewing
+grants, funding grant vaults and device calls. Any one device can close
+a grant, revoke every grant or sweep a grant vault, so stopping agents
+and recovering funds never waits for a quorum. An agent holds a grant:
 a permission for one grantee key to move one asset, SOL or one token
 mint, out of the vault. A grant is bounded by a per call cap, a remaining cap,
 an expiry and a recipient list. A grant with a period refills its
 remaining cap to its cap once every period, which gives an agent a
 daily or weekly budget. The program checks the grant on every
-spend. Any device can renew or close one grant, or revoke every grant
-at once.
+spend. The threshold of devices can renew a grant, and any one device
+can close one grant or revoke every grant at once.
 
 A grant is one of two kinds. A transfer grant lets the agent transfer
 funds from the vault to a recipient. A call grant is a token grant that
@@ -36,11 +40,13 @@ everything its grant vault holds, including positions it owns.
 
 - **Owner key.** Signs the creation and must be a device then. The
   account address is derived from it. Afterwards it is one device like
-  any other, and a device can remove it.
-- **Any device.** Withdraws SOL and tokens to any destination, replaces
-  the devices, issues, renews and closes grants, revokes every grant,
-  funds and sweeps grant vaults, and calls any program with a grant
-  vault as signer.
+  any other, and the threshold of devices can remove it.
+- **Threshold of devices.** Withdraws SOL and tokens to any
+  destination, replaces the devices and the threshold, issues and renews
+  grants, funds grant vaults, and calls any program with a grant vault
+  as signer.
+- **Any one device.** Closes a grant, revokes every grant and sweeps a
+  grant vault back to the vault, whatever the threshold.
 - **Grantee.** Spends, or calls under a call grant, within its grant's
   bounds while the grant is live and unexpired.
 - **Payer.** Pays the rent of a new account, grant or grant vault token
@@ -51,14 +57,15 @@ everything its grant vault holds, including positions it owns.
 
 ## Accounts
 
-An account uses four kinds of program derived address. The `CustodyAccount`
-holds the state: the owner, the devices, the generation and the next
-grant id. The vault is a system account with no data. It holds the SOL
-and is the authority of the vault's associated token accounts. Each
-`Grant` holds the terms of one grant. Each grant id also has a grant
-vault, a system account with no data that signs the calls of a call
-grant and owns what they hold. It is derived from the account and the
-grant id, so devices can still reach it after the grant is closed.
+An account uses four kinds of program derived address. The
+`CustodyAccount` holds the state: the owner, the devices, the threshold,
+the generation and the next grant id. The vault is a system account with
+no data. It holds the SOL and is the authority of the vault's associated
+token accounts. Each `Grant` holds the terms of one grant. Each grant id
+also has a grant vault, a system account with no data that signs the
+calls of a call grant and owns what they hold. It is derived from the
+account and the grant id, so devices can still reach it after the grant
+is closed.
 
 | Address | Seeds |
 | --- | --- |
@@ -72,7 +79,7 @@ flowchart LR
     owner["Owner key"]
     device["Device key"]
     grantee["Grantee key"]
-    account["CustodyAccount<br/>owner, devices, generation"]
+    account["CustodyAccount<br/>owner, devices, threshold, generation"]
     vault["Vault<br/>SOL, authority of token accounts"]
     ata["Vault token accounts<br/>one per mint"]
     grant["Grant<br/>grantee, asset, caps, period, expiry, recipients, programs"]
@@ -99,20 +106,29 @@ moves its rent to the vault. The `CustodyAccount` is never closed.
 
 | Instruction | Signer | What it does |
 | --- | --- | --- |
-| `create_account` | Owner and payer | Creates the account with 1 to 8 distinct devices, including the owner. |
-| `set_devices` | Any device | Replaces the device list with 1 to 8 distinct keys. |
-| `withdraw_sol` | Any device | Transfers lamports from the vault to any address. |
-| `withdraw_token` | Any device | Transfers tokens from the vault's associated token account to any token account of the same mint. |
-| `issue_grant` | Any device and payer | Creates a grant at the account's next grant id, under the current generation, with its first period starting now. |
-| `renew_grant` | Any device | Replaces a live grant's caps, period, expiry, recipients and programs, sets its remaining cap to the new cap and starts a new period now. The grant may be expired. It keeps its id, grantee, mint and generation, and stays a transfer grant or a call grant. |
-| `close_grant` | Any device | Closes a grant, live or dead, and moves its rent to the vault. |
-| `revoke_all_grants` | Any device | Raises the account's generation, which kills every grant issued before. |
+| `create_account` | Owner and payer | Creates the account with 1 to 8 distinct devices, including the owner, and a threshold of 1 to 3, at most the number of devices. |
+| `set_devices` | Threshold of devices | Replaces the device list with 1 to 8 distinct keys and the threshold with 1 to 3, at most the number of devices. |
+| `withdraw_sol` | Threshold of devices | Transfers lamports from the vault to any address. |
+| `withdraw_token` | Threshold of devices | Transfers tokens from the vault's associated token account to any token account of the same mint. |
+| `issue_grant` | Threshold of devices and payer | Creates a grant at the account's next grant id, under the current generation, with its first period starting now. |
+| `renew_grant` | Threshold of devices | Replaces a live grant's caps, period, expiry, recipients and programs, sets its remaining cap to the new cap and starts a new period now. The grant may be expired. It keeps its id, grantee, mint and generation, and stays a transfer grant or a call grant. |
+| `close_grant` | Any one device | Closes a grant, live or dead, and moves its rent to the vault. |
+| `revoke_all_grants` | Any one device | Raises the account's generation, which kills every grant issued before. |
 | `spend_sol` | Grantee | Transfers lamports from the vault to a system account under a SOL transfer grant. |
 | `spend_token` | Grantee | Transfers tokens from the vault's associated token account to a token account of the grant's mint under a token transfer grant. |
 | `call_with_grant` | Grantee | Calls a program in the call grant's program list with the grant vault as signer, and lowers the remaining cap by the net outflow of the grant's mint. |
-| `fund_grant` | Any device and payer | Transfers tokens of the grant's mint from the vault's associated token account to the grant vault's, which the payer creates if missing. |
-| `sweep_grant_vault` | Any device | Moves every token of one mint from a grant vault token account to the vault's associated token account, closes it, and moves the grant vault's lamports to the vault. |
-| `device_call` | Any device | Calls any program with a grant vault as signer and no cap, for example to unwind a position an agent opened. |
+| `fund_grant` | Threshold of devices and payer | Transfers tokens of the grant's mint from the vault's associated token account to the grant vault's, which the payer creates if missing. |
+| `sweep_grant_vault` | Any one device | Moves every token of one mint from a grant vault token account to the vault's associated token account, closes it, and moves the grant vault's lamports to the vault. |
+| `device_call` | Threshold of devices | Calls any program with a grant vault as signer and no cap, for example to unwind a position an agent opened. |
+
+An instruction that needs the threshold takes a `device` signer and two
+optional signers, `second_device` and `third_device`. It counts the
+distinct devices among the three: a key passed twice counts once, and a
+signer that is not a device counts for nothing. The `device` signer must
+be a device itself (`NotDevice`), and fewer approvals than the threshold
+fail with `NotEnoughApprovals`. Approvals never come from the remaining
+accounts, which stay free for transfer hook and call accounts, so the
+threshold is at most 3.
 
 Errors are listed in the `CustodyError` enum in
 [errors.rs](programs/account_custody/src/errors.rs).
@@ -132,8 +148,8 @@ details are in [Design](docs/design.md#token-programs).
 
 ## Bounds
 
-Caps, periods, expiry, recipients, programs, the device list and the
-token program are bounded as listed in the
+Caps, periods, expiry, recipients, programs, the device list, the
+threshold and the token program are bounded as listed in the
 [overview](docs/overview.md#bounds).
 
 ## Quick start

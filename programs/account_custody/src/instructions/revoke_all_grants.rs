@@ -7,7 +7,7 @@ use crate::{constants::ACCOUNT_SEED, errors::CustodyError, state::CustodyAccount
 /// Accounts of the `revoke_all_grants` instruction.
 #[derive(Accounts)]
 pub struct RevokeAllGrants<'info> {
-    /// A device of the account.
+    /// Any one device of the account, whatever the threshold.
     pub device: Signer<'info>,
     /// The account whose grants are revoked.
     #[account(

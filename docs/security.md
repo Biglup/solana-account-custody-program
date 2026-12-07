@@ -17,8 +17,8 @@ nothing.
 - **Funds.** The SOL in the vault and the tokens in the vault's
   associated token accounts, and what each grant vault holds: its
   lamports, its token accounts and positions it owns in other programs.
-- **Authority.** The `CustodyAccount`: the device list and the
-  generation.
+- **Authority.** The `CustodyAccount`: the device list, the threshold
+  and the generation.
 - **Grants.** Each `Grant` and its remaining cap.
 - **Availability.** The devices' ability to withdraw and revoke, and
   each grantee's ability to spend within its grant.
@@ -26,14 +26,16 @@ nothing.
 ## Attackers
 
 - **A grantee** trying to move more than its grant allows, in total or
-  within one period, another asset, to another recipient, after expiry or after revocation, or,
-  under a call grant, to use a call to reach the vault or another
-  grant's grant vault.
+  within one period, another asset, to another recipient, after expiry
+  or after revocation, or, under a call grant, to use a call to reach
+  the vault or another grant's grant vault.
+- **A holder of fewer devices than the threshold**, such as a thief of
+  one device, trying to act as the account.
 - **An outsider** with no key, or with a key of another account.
 - **A payer** acting in bad faith.
 
-A device is trusted with the whole account. It is not an attacker in
-this model.
+The threshold of devices is trusted with the whole account. It is not
+an attacker in this model.
 
 ## Missing signer or authority
 
@@ -47,6 +49,7 @@ account's device list (`NotDevice`), and a grantee must be the grant's
 Tests: `attack_missing_signer_owner_on_create_account`,
 `attack_missing_signer_device_on_set_devices`,
 `attack_missing_signer_device_on_withdraw_sol`,
+`attack_missing_signer_approver_on_withdraw_sol`,
 `attack_missing_signer_device_on_withdraw_token`,
 `attack_missing_signer_device_on_issue_grant`,
 `attack_missing_signer_device_on_close_grant`,
@@ -204,8 +207,8 @@ a grantee or a device make the vault call another program. Calls to
 other programs are signed only by a grant vault. `call_with_grant`
 calls only an executable program in the grant's `programs`
 (`ProgramNotAllowed`), and `issue_grant` refuses the programs in
-`FORBIDDEN_PROGRAMS`. `device_call` calls any program, at a device's
-request.
+`FORBIDDEN_PROGRAMS`. `device_call` calls any program, at the request
+of the threshold of devices.
 
 Tests: `attack_program_substitution_fake_token_program`,
 `attack_program_substitution_fake_system_program`, and
@@ -267,9 +270,11 @@ random caps and sequences of amounts. `total_spent_never_exceeds_cap`,
 check `Grant::spend` directly.
 `spent_per_period_never_exceeds_cap` and
 `remaining_is_cap_minus_spent_in_current_period` do the same for random
-sequences of spends and waits under a refilling grant. `spend_sol_sequence_follows_rules` sends
-real `spend_sol` transactions and checks that the vault and the
-remaining cap move by the accepted total.
+sequences of spends and waits under a grant that refills every random
+period of at least `MIN_PERIOD`, from a random start.
+`spend_sol_sequence_follows_rules` sends real `spend_sol` transactions
+and checks that the vault and the remaining cap move by the accepted
+total.
 
 ## Periodic reset
 
@@ -299,6 +304,7 @@ that needs a tighter bound sets a smaller cap.
 
 Tests: `refill_waits_for_whole_period`, `refill_at_exact_boundary`,
 `refill_skips_whole_periods`, `refill_never_happens_with_zero_period`,
+`refill_leaves_grant_unchanged_before_last_reset`,
 `refill_does_not_raise_remaining_within_period`,
 `spend_refills_before_cap_check`,
 `check_terms_refuses_short_or_negative_period`,
@@ -329,9 +335,10 @@ expiry in the past. Renew a transfer grant into a call grant, or a call
 grant into a transfer grant, or move a grant to another grantee or
 asset.
 
-Mitigation. `renew_grant` needs a device (`NotDevice`), a grant of this
-account (`ConstraintHasOne`) and a grant under the account's current
-generation (`GrantDead`), so a revocation is final. The new terms pass
+Mitigation. `renew_grant` needs a device (`NotDevice`), the threshold
+of devices (`NotEnoughApprovals`), a grant of this account
+(`ConstraintHasOne`) and a grant under the account's current generation
+(`GrantDead`), so a revocation is final. The new terms pass
 the same `Grant::check_terms` as at issue. A non empty program list is
 accepted only on a call grant and an empty one only on a transfer grant
 (`GrantKindChanged`). The grantee and the mint are not parameters, so
@@ -339,7 +346,7 @@ they never change. A rejected renewal changes nothing.
 
 A renewal sets `remaining` to the new cap, whatever the grantee spent
 before, and starts a new period at the renewal. The new cap is what the
-device allows from the renewal on. Renewing a call grant, including an
+devices allow from the renewal on. Renewing a call grant, including an
 expired one, lets the grantee reach whatever its grant vault still holds
 again, under the new program list.
 
@@ -352,7 +359,9 @@ Tests, in [grants.rs](../programs/account_custody/tests/grants.rs):
 `rejects_renewal_with_period_shorter_than_minimum`,
 `rejects_renewal_listing_forbidden_program`,
 `rejects_renewal_turning_transfer_grant_into_call_grant`,
-`rejects_renewal_turning_call_grant_into_transfer_grant`.
+`rejects_renewal_turning_call_grant_into_transfer_grant`, and
+`renew_grant_needs_threshold` in
+[quorum.rs](../programs/account_custody/tests/quorum.rs).
 
 ## Calls
 
@@ -382,8 +391,8 @@ The most a call grant puts at risk is everything its grant vault
 holds, including positions it owns in other programs. Within that, a
 call can move out the grant's mint within the caps and what a position
 holds. Lamports and other mints in the checked accounts cannot leave.
-What a grant vault holds was funded by a device, brought in by calls,
-opened by a device with `device_call`, or sent by anyone.
+What a grant vault holds was funded by the devices, brought in by
+calls, opened by the devices with `device_call`, or sent by anyone.
 
 A grant lists at most 4 distinct programs, only on a token grant, and
 none of `FORBIDDEN_PROGRAMS`. `fund_grant` moves tokens only from the
@@ -442,10 +451,11 @@ revoked grants were issued.
 
 Mitigation. The remaining cap is lowered with checked subtraction
 (`CapExceeded`). `next_grant_id` and `generation` rise with checked
-addition, and the periodic reset uses checked arithmetic (`Overflow`). A spend never moves more than the vault holds:
-the system program or the token program refuses the transfer, and the
-whole transaction, the lowered cap included, is rolled back. For tokens
-the SPL Token program fails with `InsufficientFunds`.
+addition, and the periodic reset uses checked arithmetic (`Overflow`).
+A spend never moves more than the vault holds: the system program or
+the token program refuses the transfer, and the whole transaction, the
+lowered cap included, is rolled back. For tokens the SPL Token program
+fails with `InsufficientFunds`.
 
 Tests: `attack_arithmetic_amount_u64_max`,
 `attack_arithmetic_max_caps_cannot_overdraw_vault`,
@@ -459,18 +469,69 @@ Tests: `attack_arithmetic_amount_u64_max`,
 Attack. Create an account for an owner that does not sign, or without
 the owner among the devices. Create a second account for the same
 owner. Remove every device, fill the list with one key, or exceed 8
-devices.
+devices. Set a threshold of 0, above the number of devices, or above
+what one instruction can approve.
 
 Mitigation. The owner signs `create_account` and must be a device
 (`OwnerNotDevice`). The account is created with `init`, which fails if
 it exists. Every device list holds 1 to 8 distinct keys (`NoDevices`,
 `TooManyDevices`, `DuplicateDevice`), so an account always keeps at
-least one device.
+least one device. The threshold is 1 to the number of devices and at
+most 3 (`InvalidThreshold`), so the devices can always reach it.
 
 Tests: `rejects_owner_not_among_devices`,
 `rejects_second_account_for_same_owner`, `rejects_empty_devices`,
 `rejects_too_many_devices`, `rejects_duplicate_devices`,
-`attack_duplicate_devices_signer_fills_every_slot`.
+`attack_duplicate_devices_signer_fills_every_slot`;
+`rejects_threshold_out_of_bounds_at_creation`,
+`accepts_threshold_bounds_at_creation`,
+`rejects_threshold_out_of_bounds_on_set_devices` in
+[quorum.rs](../programs/account_custody/tests/quorum.rs);
+`validate_devices_accepts_threshold_bounds`,
+`validate_devices_refuses_threshold_out_of_bounds` in
+[state.rs](../programs/account_custody/src/state.rs).
+
+## Device quorum
+
+Attack. With one device of an account that needs two, withdraw, replace
+the devices, issue, renew or fund a grant, or call with a grant vault.
+Reach the threshold by passing the one device in several slots, by
+adding a signer that is not a device, by listing another device without
+its signature, or by passing approvals among the remaining accounts.
+
+Mitigation. These instructions count the distinct devices among their
+`device`, `second_device` and `third_device` signers with
+`CustodyAccount::approvals`, and refuse fewer than the threshold
+(`NotEnoughApprovals`). A key counts once whatever the slots it fills,
+a signer that is not a device counts for nothing, and every slot is a
+`Signer`, so a listed device must sign (`AccountNotSigner`). The
+remaining accounts are never counted: they are forwarded to a transfer
+hook or a called program. The `device` signer must itself be a device
+(`NotDevice`).
+
+Closing a grant, revoking every grant and sweeping a grant vault need
+one device whatever the threshold, so a single device can always stop
+agents and return a grant vault's funds to the vault. A thief of one
+device can do the same. It cannot move funds out of the account, and
+the threshold of devices issues new grants afterwards.
+
+Tests, in [quorum.rs](../programs/account_custody/tests/quorum.rs):
+`withdraw_sol_needs_two_of_three_devices`, `any_two_devices_approve`,
+`third_device_slot_counts`, `duplicate_signer_counted_once`,
+`non_device_signer_not_counted`,
+`approvals_do_not_replace_device_signer`,
+`withdraw_token_needs_threshold`, `set_devices_needs_threshold`,
+`lowered_threshold_lets_one_device_act`, `issue_grant_needs_threshold`,
+`renew_grant_needs_threshold`, `fund_grant_needs_threshold`,
+`device_call_needs_threshold`,
+`one_device_closes_grant_under_threshold`,
+`one_device_revokes_all_grants_under_threshold`,
+`one_device_sweeps_grant_vault_under_threshold`;
+`attack_missing_signer_approver_on_withdraw_sol`; and
+`approvals_count_duplicate_device_once`,
+`approvals_ignore_non_devices`,
+`approvals_reach_threshold_with_distinct_devices` in
+[state.rs](../programs/account_custody/src/state.rs).
 
 ## Payer
 
@@ -490,14 +551,16 @@ Tests: `creates_account_paid_by_separate_payer`,
   every vault. The rules hold only while the deployed code is this
   code. A deployment should make the program immutable or hold the
   upgrade authority under a multisig, and users should check which.
-- **Devices.** Any one device has full authority. A stolen device can
-  withdraw everything and remove the other devices. Protecting device
-  keys is the user's concern.
+- **Devices.** The threshold of devices has full authority. With a
+  threshold of 1, a stolen device can withdraw everything and remove
+  the other devices. With a higher threshold, a stolen device can only
+  close grants, revoke every grant and sweep grant vaults back to the
+  vault. Protecting device keys is the user's concern.
 - **Grantees.** A grantee is trusted up to its grant's bounds, and only
   while the grant is live and unexpired.
-- **Listed programs.** A device that lists a program in a call grant
-  trusts it with what the grant vault holds. The checks bound what a
-  call takes from the grant vault's token accounts, not what the
+- **Listed programs.** The devices that issue a call grant listing a
+  program trust it with what the grant vault holds. The checks bound
+  what a call takes from the grant vault's token accounts, not what the
   program does with a position the grant vault owns. They also do not
   check the price: a listed program is trusted not to trade at a bad
   rate, and within the caps it can return less than a fair amount.
@@ -529,19 +592,25 @@ Tests: `creates_account_paid_by_separate_payer`,
   locked. Sweeping a grant vault token account moves its rent to the
   vault, not to the payer of `fund_grant`.
 - **Dead grants stay on chain** until a device closes them.
+- **Losing devices can lock the account.** When fewer devices than the
+  threshold remain, nothing can withdraw, change the devices or issue
+  grants again. Any remaining device can still revoke and sweep.
+- **At most 3 approvals.** An instruction carries three device slots, so
+  the threshold is at most 3 whatever the number of devices.
 - **The owner key fixes the address.** It can create only one account,
-  even after a device removes it. Other devices need the owner's public
+  even after the devices remove it. Other devices need the owner's public
   key to derive the account address.
 - **Stranded tokens.** The program moves the vault's tokens only from
   its associated token account of the mint under the mint's token
   program. Tokens sent to another token account owned by the vault
   cannot be moved by the program. A grant vault's other token accounts
-  and positions can be moved by a device with `device_call`.
+  and positions can be moved by the devices with `device_call`, which
+  needs the threshold.
 - **Positions are not checked.** A call checks only the grant vault and
   its SPL Token and Token-2022 accounts among the forwarded accounts.
   The grantee can move what a position owned by the grant vault holds,
-  through any listed program that allows it. This includes positions a
-  device opened with `device_call`, and any yield a position earned.
+  through any listed program that allows it. This includes positions
+  the devices opened with `device_call`, and any yield a position earned.
 - **Anyone can send to a grant vault.** Anyone can send tokens or
   lamports to a grant vault. Tokens of the grant's mint sent there can
   be spent by its grantee within the caps, like funded tokens.

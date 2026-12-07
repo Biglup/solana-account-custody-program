@@ -44,7 +44,10 @@ account's device list (`NotDevice`), and a grantee must be the grant's
 Tests: `attack_missing_signer_owner_on_create_account`,
 `attack_missing_signer_device_on_set_devices`,
 `attack_missing_signer_device_on_withdraw_sol`,
+`attack_missing_signer_device_on_withdraw_token`,
 `attack_missing_signer_device_on_issue_grant`,
+`attack_missing_signer_device_on_close_grant`,
+`attack_missing_signer_device_on_revoke_all_grants`,
 `attack_missing_signer_grantee_on_spend_sol`,
 `attack_missing_signer_grantee_on_spend_token`, `rejects_stranger`,
 `rejects_stranger_sol_withdrawal`, `rejects_stranger_token_withdrawal`,
@@ -244,7 +247,7 @@ Mitigation. The payer is only charged. No check reads it. A grantee can
 spend with another key paying the fee.
 
 Tests: `creates_account_paid_by_separate_payer`,
-`separate_fee_payer_pays_for_grantee`.
+`issues_grant_with_every_field`, `separate_fee_payer_pays_for_grantee`.
 
 ## Trust assumptions
 

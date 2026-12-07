@@ -38,16 +38,14 @@ impl CustodyAccount {
     pub fn validate_devices(devices: &[Pubkey]) -> Result<()> {
         require!(!devices.is_empty(), CustodyError::NoDevices);
         require!(devices.len() <= MAX_DEVICES, CustodyError::TooManyDevices);
-
-        for (index, device) in devices.iter().enumerate() {
-            require!(
-                !devices[index + 1..].contains(device),
-                CustodyError::DuplicateDevice
-            );
-        }
-
+        require!(is_distinct(devices), CustodyError::DuplicateDevice);
         Ok(())
     }
+}
+
+/// Returns whether no key appears twice in `keys`.
+pub fn is_distinct(keys: &[Pubkey]) -> bool {
+    (1..keys.len()).all(|index| !keys[index..].contains(&keys[index - 1]))
 }
 
 /// Permission for one grantee key to move one asset out of an account vault.

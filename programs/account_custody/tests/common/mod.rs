@@ -780,7 +780,8 @@ pub fn steal_other_ix(
     )
 }
 
-/// Builds the accounts of a test exchange `approve_delegate` or `set_owner`.
+/// Builds the accounts of a test exchange `approve_delegate`, `set_owner` or
+/// `set_close_authority`.
 fn token_authority_accounts(
     user: &Pubkey,
     token_account: &Pubkey,
@@ -806,6 +807,14 @@ pub fn set_owner_ix(user: &Pubkey, token_account: &Pubkey) -> Instruction {
     dex_ix(
         token_authority_accounts(user, token_account),
         test_dex::instruction::SetOwner {},
+    )
+}
+
+/// Builds a test exchange `set_close_authority` on `token_account`, signed by `user`.
+pub fn set_close_authority_ix(user: &Pubkey, token_account: &Pubkey) -> Instruction {
+    dex_ix(
+        token_authority_accounts(user, token_account),
+        test_dex::instruction::SetCloseAuthority {},
     )
 }
 
@@ -840,6 +849,17 @@ pub fn assign_user_ix(user: &Pubkey) -> Instruction {
     )
 }
 
+/// Builds a test exchange `allocate_user` that gives `user` `space` bytes of data.
+pub fn allocate_user_ix(user: &Pubkey, space: u64) -> Instruction {
+    dex_ix(
+        test_dex::accounts::AssignUser {
+            user: *user,
+            system_program: system_program::ID,
+        },
+        test_dex::instruction::AllocateUser { space },
+    )
+}
+
 /// Builds a test exchange `drain_sol` of `amount` lamports from `user` to `destination`.
 pub fn drain_sol_ix(user: &Pubkey, destination: &Pubkey, amount: u64) -> Instruction {
     dex_ix(
@@ -864,6 +884,50 @@ pub fn reenter_ix(user: &Pubkey, inner: Instruction) -> Instruction {
     );
     ix.accounts.extend(inner.accounts);
     ix
+}
+
+/// Builds a test exchange `forward` that calls the program of `inner`
+/// with its accounts and data, carrying their signatures.
+pub fn forward_ix(inner: Instruction) -> Instruction {
+    let mut ix = dex_ix(
+        test_dex::accounts::Forward {
+            program: inner.program_id,
+        },
+        test_dex::instruction::Forward { data: inner.data },
+    );
+    ix.accounts.extend(inner.accounts);
+    ix
+}
+
+/// Builds a test exchange `withdraw_excess_lamports` that moves the lamports
+/// of `token_account`, a Token-2022 account of `user`, above its rent to
+/// `destination`.
+pub fn withdraw_excess_lamports_ix(
+    user: &Pubkey,
+    token_account: &Pubkey,
+    destination: &Pubkey,
+) -> Instruction {
+    dex_ix(
+        test_dex::accounts::WithdrawExcess {
+            user: *user,
+            token_account: *token_account,
+            destination: *destination,
+            token_program: TOKEN_2022_PROGRAM_ID,
+        },
+        test_dex::instruction::WithdrawExcessLamports {},
+    )
+}
+
+/// Builds a test exchange `sync_native` on `token_account`, a native SOL
+/// account of SPL Token.
+pub fn sync_native_ix(token_account: &Pubkey) -> Instruction {
+    dex_ix(
+        test_dex::accounts::SyncUserNative {
+            token_account: *token_account,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        test_dex::instruction::SyncNative {},
+    )
 }
 
 /// Returns the token amount held by `token_account`.

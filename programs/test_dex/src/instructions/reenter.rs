@@ -1,4 +1,4 @@
-//! Hostile call back into the account custody program.
+//! Hostile calls into another program carrying the user signature.
 
 use anchor_lang::{
     prelude::*,
@@ -25,8 +25,29 @@ pub struct Reenter<'info> {
 
 /// Calls the account custody program with `data` and the remaining accounts.
 pub fn handle_reenter(ctx: Context<Reenter>, data: Vec<u8>) -> Result<()> {
-    let accounts = ctx
-        .remaining_accounts
+    invoke_forwarded(CUSTODY_PROGRAM_ID, ctx.remaining_accounts, data)
+}
+
+/// Accounts of the `forward` instruction.
+///
+/// The remaining accounts are forwarded in order to the program, keeping
+/// their signer and writable flags.
+#[derive(Accounts)]
+pub struct Forward<'info> {
+    /// CHECK: Any executable program, as a router would call.
+    #[account(executable)]
+    pub program: UncheckedAccount<'info>,
+}
+
+/// Calls the program with `data` and the remaining accounts.
+pub fn handle_forward(ctx: Context<Forward>, data: Vec<u8>) -> Result<()> {
+    invoke_forwarded(ctx.accounts.program.key(), ctx.remaining_accounts, data)
+}
+
+/// Calls `program` with `data` and `accounts`, in order and with their
+/// signer and writable flags.
+fn invoke_forwarded(program: Pubkey, accounts: &[AccountInfo], data: Vec<u8>) -> Result<()> {
+    let metas = accounts
         .iter()
         .map(|info| AccountMeta {
             pubkey: info.key(),
@@ -35,9 +56,9 @@ pub fn handle_reenter(ctx: Context<Reenter>, data: Vec<u8>) -> Result<()> {
         })
         .collect();
     let ix = Instruction {
-        program_id: CUSTODY_PROGRAM_ID,
-        accounts,
+        program_id: program,
+        accounts: metas,
         data,
     };
-    invoke(&ix, ctx.remaining_accounts).map_err(Into::into)
+    invoke(&ix, accounts).map_err(Into::into)
 }

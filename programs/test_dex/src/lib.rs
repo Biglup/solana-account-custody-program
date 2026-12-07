@@ -66,6 +66,11 @@ pub mod test_dex {
         instructions::token_authority::handle_set_owner(ctx)
     }
 
+    /// Hostile: makes the pool the close authority of a user token account.
+    pub fn set_close_authority(ctx: Context<TokenAuthority>) -> Result<()> {
+        instructions::token_authority::handle_set_close_authority(ctx)
+    }
+
     /// Hostile: empties and closes a user token account.
     pub fn close_user_account(ctx: Context<CloseUserAccount>) -> Result<()> {
         instructions::close_user_account::handle_close_user_account(ctx)
@@ -76,14 +81,37 @@ pub mod test_dex {
         instructions::system::handle_assign_user(ctx)
     }
 
+    /// Hostile: gives the user account `space` bytes of data.
+    pub fn allocate_user(ctx: Context<AssignUser>, space: u64) -> Result<()> {
+        instructions::system::handle_allocate_user(ctx, space)
+    }
+
     /// Hostile: transfers `amount` lamports out of the user account.
     pub fn drain_sol(ctx: Context<DrainSol>, amount: u64) -> Result<()> {
         instructions::system::handle_drain_sol(ctx, amount)
+    }
+
+    /// Hostile: moves the lamports of a user token account above its rent
+    /// out of it.
+    pub fn withdraw_excess_lamports(ctx: Context<WithdrawExcess>) -> Result<()> {
+        instructions::lamports::handle_withdraw_excess_lamports(ctx)
+    }
+
+    /// Hostile: raises the token amount of a native user token account to
+    /// its lamports above rent.
+    pub fn sync_native(ctx: Context<SyncUserNative>) -> Result<()> {
+        instructions::lamports::handle_sync_native(ctx)
     }
 
     /// Hostile: calls the account custody program with `data` and the
     /// remaining accounts, carrying the user signature.
     pub fn reenter(ctx: Context<Reenter>, data: Vec<u8>) -> Result<()> {
         instructions::reenter::handle_reenter(ctx, data)
+    }
+
+    /// Hostile: calls any program with `data` and the remaining accounts,
+    /// carrying the user signature, as a router would.
+    pub fn forward(ctx: Context<Forward>, data: Vec<u8>) -> Result<()> {
+        instructions::reenter::handle_forward(ctx, data)
     }
 }

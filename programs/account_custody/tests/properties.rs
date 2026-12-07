@@ -3,14 +3,18 @@
 //! For random caps and sequences of spend amounts, the total spent never
 //! exceeds the cap, no single spend exceeds the per call cap, and the
 //! remaining cap always equals the cap minus the sum of accepted spends.
+//! For random sequences of honest and hostile calls, the grant vault never
+//! loses more of the grant's mint than the cap.
 
 mod common;
 
 use account_custody::{CustodyAccount, Grant, IssueGrantParams};
 use anchor_lang::prelude::Pubkey;
+use anchor_spl::associated_token::get_associated_token_address;
 use common::*;
 use proptest::prelude::*;
 use solana_signer::Signer;
+use test_dex::{ID as TEST_DEX_ID, OVERCHARGE, RATE};
 
 /// Expiry of the grants spent directly through [`Grant::spend`].
 const EXPIRES_AT: i64 = 1_000;
@@ -20,6 +24,10 @@ const DEPOSIT: u64 = 1_000_000_000;
 
 /// Seconds between issuance and the expiry of the transaction sequence grant.
 const LIFETIME: i64 = 3_600;
+
+/// Tokens of the grant's mint moved to the grant vault in the call sequence
+/// property, more than any issuable cap.
+const FUNDS: u64 = 10_000;
 
 /// Returns a live SOL grant of `account` with the given caps.
 fn grant(account: &CustodyAccount, per_call_cap: u64, cap: u64) -> Grant {
@@ -179,5 +187,73 @@ proptest! {
         prop_assert!(spent <= cap);
         prop_assert_eq!(fetch::<Grant>(&svm, &grant).remaining, cap - spent);
         prop_assert_eq!(balance(&svm, &fixture.vault), DEPOSIT - spent);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Real `call_with_grant` transactions, each an honest swap or a
+    /// `take_more` that pays nothing back, accept exactly the calls whose
+    /// outflow fits both caps, and the grant vault never loses more of the
+    /// grant's mint than the cap.
+    #[test]
+    fn call_sequence_never_loses_more_than_cap(
+        (per_call_cap, cap) in issuable_caps(),
+        calls in prop::collection::vec((0..=1_200u64, any::<bool>()), 1..8),
+    ) {
+        let mut svm = setup_with_test_dex();
+        let pool = create_pool(&mut svm);
+        let fixture = account_with_two_devices(&mut svm);
+        let owner = &fixture.owner;
+        let vault_a = create_ata(&mut svm, owner, &pool.mint_a, &fixture.vault);
+        mint_to(&mut svm, owner, &pool.mint_a, &pool.issuer, &vault_a, FUNDS);
+        let grantee = funded_keypair(&mut svm);
+        let params = IssueGrantParams {
+            grantee: grantee.pubkey(),
+            mint: Some(pool.mint_a),
+            per_call_cap,
+            cap,
+            expires_at: now(&svm) + LIFETIME,
+            recipients: vec![],
+            programs: vec![TEST_DEX_ID],
+        };
+        let grant = issue_grant(&mut svm, owner, &fixture.address, 0, params);
+        let fund = fund_grant_ix(
+            &owner.pubkey(),
+            &owner.pubkey(),
+            &fixture.address,
+            0,
+            &pool.mint_a,
+            FUNDS,
+        );
+        send(&mut svm, &[fund], owner, &[]).expect("fund_grant failed");
+        let grant_vault = grant_vault_pda(&fixture.address, 0);
+        let grant_vault_a = get_associated_token_address(&grant_vault, &pool.mint_a);
+        let grant_vault_b = create_ata(&mut svm, owner, &pool.mint_b, &grant_vault);
+        let mut remaining = cap;
+
+        for (amount, hostile) in calls {
+            let (inner, outflow) = if hostile {
+                let take = take_more_ix(&grant_vault, &pool.mint_a, &grant_vault_a, &pool.pool_a, amount);
+                (take, amount * OVERCHARGE)
+            } else {
+                let swap = swap_ix(&pool, &grant_vault, &grant_vault_a, &grant_vault_b, amount, amount * RATE);
+                (swap, amount)
+            };
+            let allowed = outflow <= per_call_cap && outflow <= remaining;
+            let ix = call_with_grant_ix(&grantee.pubkey(), &fixture.address, 0, inner);
+
+            let accepted = send(&mut svm, &[ix], &grantee, &[]).is_ok();
+
+            prop_assert_eq!(accepted, allowed);
+            if accepted {
+                remaining -= outflow;
+            }
+            let lost = FUNDS - token_balance(&svm, &grant_vault_a);
+            prop_assert!(lost <= cap);
+            prop_assert_eq!(lost, cap - remaining);
+            prop_assert_eq!(fetch::<Grant>(&svm, &grant).remaining, remaining);
+        }
     }
 }

@@ -87,4 +87,7 @@ pub enum CustodyError {
     /// A transfer was attempted under a call grant.
     #[msg("A call grant cannot transfer funds")]
     CallGrantCannotTransfer,
+    /// A grant vault was funded under a transfer grant.
+    #[msg("Only a call grant can be funded")]
+    NotCallGrant,
 }

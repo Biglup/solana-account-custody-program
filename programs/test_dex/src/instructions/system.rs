@@ -2,7 +2,7 @@
 
 use anchor_lang::{prelude::*, system_program};
 
-/// Accounts of the `assign_user` instruction.
+/// Accounts of the `assign_user` and `allocate_user` instructions.
 #[derive(Accounts)]
 pub struct AssignUser<'info> {
     /// System account handed to the test exchange.
@@ -19,6 +19,15 @@ pub fn handle_assign_user(ctx: Context<AssignUser>) -> Result<()> {
     };
     let cpi = CpiContext::new(System::id(), accounts);
     system_program::assign(cpi, &crate::ID)
+}
+
+/// Gives the user account `space` bytes of data.
+pub fn handle_allocate_user(ctx: Context<AssignUser>, space: u64) -> Result<()> {
+    let accounts = system_program::Allocate {
+        account_to_allocate: ctx.accounts.user.to_account_info(),
+    };
+    let cpi = CpiContext::new(System::id(), accounts);
+    system_program::allocate(cpi, space)
 }
 
 /// Accounts of the `drain_sol` instruction.

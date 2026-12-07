@@ -72,46 +72,46 @@ pub fn invoke_as(
     invoke_signed(&ix, accounts, &[seeds]).map_err(Into::into)
 }
 
-/// Records the lamports of `vault` and the state of every distinct account
-/// in `accounts` that is a token account of `vault`.
-pub fn snapshot(vault: &AccountInfo, accounts: &[AccountInfo]) -> Snapshot {
+/// Records the lamports of `grant_vault` and the state of every distinct
+/// account in `accounts` that is a token account of `grant_vault`.
+pub fn snapshot(grant_vault: &AccountInfo, accounts: &[AccountInfo]) -> Snapshot {
     let mut snapshot = Snapshot {
-        lamports: vault.lamports(),
+        lamports: grant_vault.lamports(),
         tokens: Vec::new(),
     };
     for info in accounts {
         if snapshot.tokens.iter().any(|token| token.key == info.key()) {
             continue;
         }
-        if let Some(token) = read_token(info, &vault.key()) {
+        if let Some(token) = read_token(info, &grant_vault.key()) {
             snapshot.tokens.push(token);
         }
     }
     snapshot
 }
 
-/// Checks `vault` and its token accounts against `before` and returns the
-/// net outflow of `mint`.
+/// Checks `grant_vault` and its token accounts against `before` and returns
+/// the net outflow of `mint`.
 ///
-/// The vault must still be a system account with no data and no fewer
+/// The grant vault must still be a system account with no data and no fewer
 /// lamports. Each recorded token account must still be a token account of
-/// the vault under the same token program, with the same mint, delegate and
-/// close authority, no larger delegated amount and no fewer lamports, and
-/// must hold no fewer tokens unless its mint is `mint`. The net outflow is
-/// the recorded total of `mint` minus the total after, or zero when the
-/// total did not fall.
+/// the grant vault under the same token program, with the same mint,
+/// delegate and close authority, no larger delegated amount and no fewer
+/// lamports, and must hold no fewer tokens unless its mint is `mint`. The
+/// net outflow is the recorded total of `mint` minus the total after, or
+/// zero when the total did not fall.
 pub fn verify(
-    vault: &AccountInfo,
+    grant_vault: &AccountInfo,
     accounts: &[AccountInfo],
     before: &Snapshot,
     mint: &Pubkey,
 ) -> Result<u64> {
     require!(
-        vault.owner == &system_program::ID && vault.data_is_empty(),
+        grant_vault.owner == &system_program::ID && grant_vault.data_is_empty(),
         CustodyError::VaultChanged
     );
     require!(
-        vault.lamports() >= before.lamports,
+        grant_vault.lamports() >= before.lamports,
         CustodyError::UnexpectedOutflow
     );
 
@@ -121,7 +121,7 @@ pub fn verify(
         let after = accounts
             .iter()
             .find(|info| info.key() == token.key)
-            .and_then(|info| read_token(info, &vault.key()))
+            .and_then(|info| read_token(info, &grant_vault.key()))
             .ok_or(CustodyError::VaultChanged)?;
         require!(
             after.program == token.program
@@ -153,21 +153,24 @@ pub fn verify(
     Ok(total_before.saturating_sub(total_after))
 }
 
-/// Reads `info` as a token account of `vault` under SPL Token or Token-2022.
-/// Returns `None` for any other account.
-fn read_token(info: &AccountInfo, vault: &Pubkey) -> Option<TokenSnapshot> {
+/// Reads `info` as a token account of `grant_vault` under SPL Token or
+/// Token-2022. Returns `None` for any other account.
+fn read_token(info: &AccountInfo, grant_vault: &Pubkey) -> Option<TokenSnapshot> {
     let program = *info.owner;
     if program != token::ID && program != token_2022::ID {
         return None;
     }
     let data = info.try_borrow_data().ok()?;
     let account = TokenAccount::try_deserialize(&mut &data[..]).ok()?;
+    if account.owner != *grant_vault {
+        return None;
+    }
     let lamports = if account.is_native.is_some() {
         info.lamports().saturating_sub(account.amount)
     } else {
         info.lamports()
     };
-    (account.owner == *vault).then(|| TokenSnapshot {
+    Some(TokenSnapshot {
         key: info.key(),
         program,
         mint: account.mint,

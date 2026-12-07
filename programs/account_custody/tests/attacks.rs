@@ -1,20 +1,42 @@
 //! Attack suite.
 //!
 //! Each test mounts one standard Solana attack as a real transaction and
-//! asserts that the program refuses it and that no funds move.
+//! asserts that the program refuses it and that no funds move. The
+//! `attack_call_*` tests have a call grant's grantee make its grant vault
+//! sign a hostile test exchange instruction, and show that a call takes at
+//! most the grant's remaining cap of the grant's mint and nothing else.
 
 #![allow(clippy::result_large_err)]
 
 mod common;
 
 use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX_DEVICES};
-use anchor_lang::{error::ErrorCode, prelude::Pubkey, solana_program::instruction::Instruction};
+use anchor_lang::{
+    error::ErrorCode,
+    prelude::Pubkey,
+    solana_program::{
+        instruction::{error::InstructionError, Instruction},
+        program_option::COption,
+    },
+    system_program,
+};
+use anchor_spl::{
+    associated_token::get_associated_token_address, token_2022::ID as TOKEN_2022_PROGRAM_ID,
+};
 use common::*;
-use litesvm::LiteSVM;
-use litesvm_token::spl_token::error::TokenError;
+use litesvm::{types::TransactionResult, LiteSVM};
+use litesvm_token::{
+    create_native_mint, get_spl_account,
+    spl_token::{
+        error::TokenError, instruction as token_instruction, native_mint,
+        state::Account as TokenAccount, ID as TOKEN_PROGRAM_ID,
+    },
+};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
+use solana_transaction_error::TransactionError;
+use test_dex::ID as TEST_DEX_ID;
 
 /// Lamports or tokens deposited to the vault of each attacked account.
 const DEPOSIT: u64 = 1_000_000_000;
@@ -27,6 +49,12 @@ const CAP: u64 = 250_000_000;
 
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
+
+/// Tokens of mint A moved to each grant vault, more than [`CAP`].
+const FUNDS: u64 = 400_000_000;
+
+/// Decimals of the test mints.
+const DECIMALS: u8 = 6;
 
 /// An account with a grant to an agent key.
 struct Granted {
@@ -668,7 +696,7 @@ fn attack_missing_signer_grantee_on_spend_token() {
     assert_eq!(token_balance(&svm, &token.vault_ata), DEPOSIT);
 }
 
-/// Only the vault's associated token account can be spent from, not another vault owned token account.
+/// Only the vault's associated token account can be spent from, not another vault token account.
 #[test]
 fn attack_token_substitution_source_not_vault_ata() {
     let mut svm = setup();
@@ -1093,4 +1121,614 @@ fn attack_duplicate_devices_signer_fills_every_slot() {
         account.devices,
         vec![fixture.owner.pubkey(), fixture.second_device.pubkey()]
     );
+}
+
+/// An account holding mint A next to the test exchange pool.
+struct Pooled {
+    /// The account and its devices.
+    fixture: Fixture,
+    /// The test exchange pool.
+    pool: Pool,
+    /// Vault token account of mint A, holding what is not funded to grants.
+    vault_a: Pubkey,
+}
+
+/// A call grant of mint A that allows calls to the test exchange, with its
+/// funded grant vault.
+struct CallGranted {
+    /// Grant id within the account.
+    id: u64,
+    /// Key allowed to call under the grant.
+    grantee: Keypair,
+    /// Address of the grant.
+    grant: Pubkey,
+    /// Grant vault of the grant, holding [`DEPOSIT`] lamports.
+    grant_vault: Pubkey,
+    /// Grant vault token account of mint A, holding [`FUNDS`].
+    grant_vault_a: Pubkey,
+    /// Grant vault token account of mint B, holding [`DEPOSIT`].
+    grant_vault_b: Pubkey,
+}
+
+/// Creates a pool and an account holding [`DEPOSIT`] of mint A.
+fn pooled(svm: &mut LiteSVM) -> Pooled {
+    let pool = create_pool(svm);
+    let fixture = account_with_two_devices(svm);
+    let vault_a = create_ata(svm, &fixture.owner, &pool.mint_a, &fixture.vault);
+    mint_to(
+        svm,
+        &fixture.owner,
+        &pool.mint_a,
+        &pool.issuer,
+        &vault_a,
+        DEPOSIT,
+    );
+    Pooled {
+        fixture,
+        pool,
+        vault_a,
+    }
+}
+
+/// Issues call grant `id` of mint A, funds its grant vault with [`FUNDS`]
+/// of mint A, and gives the grant vault [`DEPOSIT`] of mint B and
+/// [`DEPOSIT`] lamports.
+fn call_grant(svm: &mut LiteSVM, pooled: &Pooled, id: u64) -> CallGranted {
+    let owner = &pooled.fixture.owner;
+    let address = pooled.fixture.address;
+    let pool = &pooled.pool;
+    let grantee = funded_keypair(svm);
+    let params = IssueGrantParams {
+        grantee: grantee.pubkey(),
+        mint: Some(pool.mint_a),
+        per_call_cap: PER_CALL_CAP,
+        cap: CAP,
+        expires_at: now(svm) + LIFETIME,
+        recipients: vec![],
+        programs: vec![TEST_DEX_ID],
+    };
+    let grant = issue_grant(svm, owner, &address, id, params);
+    let fund = fund_grant_ix(
+        &owner.pubkey(),
+        &owner.pubkey(),
+        &address,
+        id,
+        &pool.mint_a,
+        FUNDS,
+    );
+    send(svm, &[fund], owner, &[]).expect("fund_grant failed");
+    let grant_vault = grant_vault_pda(&address, id);
+    let grant_vault_b = create_ata(svm, owner, &pool.mint_b, &grant_vault);
+    mint_to(
+        svm,
+        owner,
+        &pool.mint_b,
+        &pool.issuer,
+        &grant_vault_b,
+        DEPOSIT,
+    );
+    let depositor = funded_keypair(svm);
+    transfer_sol(svm, &depositor, &grant_vault, DEPOSIT);
+    CallGranted {
+        id,
+        grantee,
+        grant,
+        grant_vault,
+        grant_vault_a: get_associated_token_address(&grant_vault, &pool.mint_a),
+        grant_vault_b,
+    }
+}
+
+/// Creates a pool, an account and its call grant 0.
+fn call_granted(svm: &mut LiteSVM) -> (Pooled, CallGranted) {
+    let pooled = pooled(svm);
+    let grant = call_grant(svm, &pooled, 0);
+    (pooled, grant)
+}
+
+/// Sends `inner` under `grant` through `call_with_grant`, with the grant
+/// vault as signer, signed by the grantee.
+fn call(
+    svm: &mut LiteSVM,
+    pooled: &Pooled,
+    grant: &CallGranted,
+    inner: Instruction,
+) -> TransactionResult {
+    let ix = call_with_grant_ix(
+        &grant.grantee.pubkey(),
+        &pooled.fixture.address,
+        grant.id,
+        inner,
+    );
+    send(svm, &[ix], &grant.grantee, &[])
+}
+
+/// Builds a test exchange `take_more` of `amount` of mint A from the grant
+/// vault into the pool, which takes twice `amount` and pays nothing back.
+fn take_more_from_grant_vault(pooled: &Pooled, grant: &CallGranted, amount: u64) -> Instruction {
+    take_more_ix(
+        &grant.grant_vault,
+        &pooled.pool.mint_a,
+        &grant.grant_vault_a,
+        &pooled.pool.pool_a,
+        amount,
+    )
+}
+
+/// Builds an SPL Token transfer of `amount` of mint A from `source` to the
+/// pool, authorized by the grant vault.
+fn transfer_a_ix(
+    pooled: &Pooled,
+    grant: &CallGranted,
+    source: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    token_instruction::transfer_checked(
+        &TOKEN_PROGRAM_ID,
+        source,
+        &pooled.pool.mint_a,
+        &pooled.pool.pool_a,
+        &grant.grant_vault,
+        &[],
+        amount,
+        DECIMALS,
+    )
+    .expect("transfer instruction failed")
+}
+
+/// Returns the token account state at `address`.
+fn token_account(svm: &LiteSVM, address: &Pubkey) -> TokenAccount {
+    get_spl_account::<TokenAccount>(svm, address).expect("token account not found")
+}
+
+/// Asserts that the grant vault still holds [`FUNDS`] of mint A,
+/// [`DEPOSIT`] of mint B and [`DEPOSIT`] lamports as a plain system
+/// account, and that the grant has its whole cap.
+fn assert_grant_untouched(svm: &LiteSVM, grant: &CallGranted) {
+    assert_eq!(token_balance(svm, &grant.grant_vault_a), FUNDS);
+    assert_eq!(token_balance(svm, &grant.grant_vault_b), DEPOSIT);
+    let grant_vault = svm
+        .get_account(&grant.grant_vault)
+        .expect("grant vault not found");
+    assert_eq!(grant_vault.owner, system_program::ID);
+    assert!(grant_vault.data.is_empty());
+    assert_eq!(grant_vault.lamports, DEPOSIT);
+    assert_eq!(remaining(svm, &grant.grant), CAP);
+}
+
+/// Asserts that the grant is untouched and that the vault holds the rest of
+/// [`DEPOSIT`] of mint A.
+fn assert_call_refused(svm: &LiteSVM, pooled: &Pooled, grant: &CallGranted) {
+    assert_grant_untouched(svm, grant);
+    assert_eq!(token_balance(svm, &pooled.vault_a), DEPOSIT - FUNDS);
+}
+
+/// A called program cannot take more of the grant's mint than the per call cap.
+#[test]
+fn attack_call_take_more_beyond_per_call_cap() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let take = take_more_from_grant_vault(&pooled, &grant, PER_CALL_CAP / 2 + 1);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, take),
+        CustodyError::PerCallCapExceeded,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 0);
+}
+
+/// A called program cannot take more of the grant's mint than the remaining cap.
+#[test]
+fn attack_call_take_more_beyond_remaining() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    for _ in 0..2 {
+        let take = take_more_from_grant_vault(&pooled, &grant, PER_CALL_CAP / 2);
+        call(&mut svm, &pooled, &grant, take).expect("call within caps failed");
+    }
+    let take = take_more_from_grant_vault(&pooled, &grant, PER_CALL_CAP / 2);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, take),
+        CustodyError::CapExceeded,
+    );
+    assert_eq!(
+        token_balance(&svm, &grant.grant_vault_a),
+        FUNDS - 2 * PER_CALL_CAP
+    );
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 2 * PER_CALL_CAP);
+    assert_eq!(remaining(&svm, &grant.grant), CAP - 2 * PER_CALL_CAP);
+}
+
+/// A called program cannot take tokens of a mint other than the grant's.
+#[test]
+fn attack_call_steal_other() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let steal = steal_other_ix(
+        &grant.grant_vault,
+        &pooled.pool.mint_b,
+        &grant.grant_vault_b,
+        &pooled.pool.pool_b,
+        1,
+    );
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, steal),
+        CustodyError::UnexpectedOutflow,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_b), POOL_LIQUIDITY);
+}
+
+/// A called program cannot make itself delegate of a grant vault token account.
+#[test]
+fn attack_call_approve_delegate() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let approve = approve_delegate_ix(&grant.grant_vault, &grant.grant_vault_a);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, approve),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(
+        token_account(&svm, &grant.grant_vault_a).delegate,
+        COption::None
+    );
+}
+
+/// A called program cannot raise the allowance of an existing delegate.
+#[test]
+fn attack_call_reapprove_delegate_higher() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let approve = token_instruction::approve(
+        &TOKEN_PROGRAM_ID,
+        &grant.grant_vault_a,
+        &pool_pda(),
+        &grant.grant_vault,
+        &[],
+        PER_CALL_CAP,
+    )
+    .expect("approve instruction failed");
+    let ix = device_call_ix(
+        &pooled.fixture.owner.pubkey(),
+        &pooled.fixture.address,
+        grant.id,
+        approve,
+    );
+    send(&mut svm, &[ix], &pooled.fixture.owner, &[]).expect("device approve failed");
+    let reapprove = approve_delegate_ix(&grant.grant_vault, &grant.grant_vault_a);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, reapprove),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    let account = token_account(&svm, &grant.grant_vault_a);
+    assert_eq!(account.delegate, COption::Some(pool_pda()));
+    assert_eq!(account.delegated_amount, PER_CALL_CAP);
+}
+
+/// A called program cannot take ownership of a grant vault token account.
+#[test]
+fn attack_call_set_owner() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let set_owner = set_owner_ix(&grant.grant_vault, &grant.grant_vault_a);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, set_owner),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(
+        token_account(&svm, &grant.grant_vault_a).owner,
+        grant.grant_vault
+    );
+}
+
+/// A called program cannot make itself delegate of a grant vault Token-2022 account.
+#[test]
+fn attack_call_approve_delegate_token_2022() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let (_, grant_vault_2022) = deposit_token_2022(&mut svm, &grant.grant_vault, DEPOSIT);
+    let approve = substitute(
+        approve_delegate_ix(&grant.grant_vault, &grant_vault_2022),
+        &TOKEN_PROGRAM_ID,
+        &TOKEN_2022_PROGRAM_ID,
+    );
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, approve),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    let account = token_account(&svm, &grant_vault_2022);
+    assert_eq!(account.delegate, COption::None);
+    assert_eq!(account.amount, DEPOSIT);
+}
+
+/// A called program cannot set a close authority on a grant vault native account.
+#[test]
+fn attack_call_set_close_authority() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    create_native_mint(&mut svm);
+    let grant_vault_native = create_ata(
+        &mut svm,
+        &pooled.fixture.owner,
+        &native_mint::ID,
+        &grant.grant_vault,
+    );
+    let lamports = balance(&svm, &grant_vault_native);
+    let set_close_authority = set_close_authority_ix(&grant.grant_vault, &grant_vault_native);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, set_close_authority),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(
+        token_account(&svm, &grant_vault_native).close_authority,
+        COption::None
+    );
+    assert_eq!(balance(&svm, &grant_vault_native), lamports);
+}
+
+/// A called program cannot empty and close a grant vault token account.
+#[test]
+fn attack_call_close_user_account() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let close = close_user_account_ix(
+        &grant.grant_vault,
+        &pooled.pool.mint_a,
+        &grant.grant_vault_a,
+        &pooled.pool.pool_a,
+    );
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, close),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 0);
+}
+
+/// A called program cannot assign the grant vault to itself.
+#[test]
+fn attack_call_assign_user() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+
+    assert_custody_error(
+        call(
+            &mut svm,
+            &pooled,
+            &grant,
+            assign_user_ix(&grant.grant_vault),
+        ),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+}
+
+/// A called program cannot give the grant vault data.
+#[test]
+fn attack_call_allocate_user() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let allocate = allocate_user_ix(&grant.grant_vault, 8);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, allocate),
+        CustodyError::VaultChanged,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+}
+
+/// A called program cannot take lamports from the grant vault.
+#[test]
+fn attack_call_drain_sol() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let thief = Pubkey::new_unique();
+    let drain = drain_sol_ix(&grant.grant_vault, &thief, 1);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, drain),
+        CustodyError::UnexpectedOutflow,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(balance(&svm, &thief), 0);
+}
+
+/// A called program cannot call back into the program to make a second call under the grant.
+#[test]
+fn attack_call_reenter() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let inner = call_with_grant_ix(
+        &grant.grantee.pubkey(),
+        &pooled.fixture.address,
+        grant.id,
+        take_more_from_grant_vault(&pooled, &grant, PER_CALL_CAP / 2),
+    );
+    let reenter = reenter_ix(&grant.grant_vault, inner);
+
+    assert_transaction_error(
+        call(&mut svm, &pooled, &grant, reenter),
+        TransactionError::InstructionError(0, InstructionError::ReentrancyNotAllowed),
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+}
+
+/// A grant vault token account passed as not writable cannot be moved by the called program.
+#[test]
+fn attack_call_readonly_token_account() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let mut transfer = token_instruction::transfer_checked(
+        &TOKEN_PROGRAM_ID,
+        &grant.grant_vault_b,
+        &pooled.pool.mint_b,
+        &pooled.pool.pool_b,
+        &grant.grant_vault,
+        &[],
+        DEPOSIT,
+        DECIMALS,
+    )
+    .expect("transfer instruction failed");
+    transfer.accounts[0].is_writable = false;
+
+    assert_transaction_error(
+        call(&mut svm, &pooled, &grant, forward_ix(transfer)),
+        TransactionError::InstructionError(0, InstructionError::ReadonlyDataModified),
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_b), POOL_LIQUIDITY);
+}
+
+/// A swap at the worst rate, paying nothing back, loses at most the grant's cap.
+#[test]
+fn attack_call_terrible_rate_loses_at_most_cap() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    for amount in [
+        PER_CALL_CAP / 2,
+        PER_CALL_CAP / 2,
+        (CAP - 2 * PER_CALL_CAP) / 2,
+    ] {
+        let take = take_more_from_grant_vault(&pooled, &grant, amount);
+        call(&mut svm, &pooled, &grant, take).expect("call within caps failed");
+    }
+    let take = take_more_from_grant_vault(&pooled, &grant, 1);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, take),
+        CustodyError::CapExceeded,
+    );
+    assert_eq!(token_balance(&svm, &grant.grant_vault_a), FUNDS - CAP);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), CAP);
+    assert_eq!(token_balance(&svm, &grant.grant_vault_b), DEPOSIT);
+    assert_eq!(token_balance(&svm, &pooled.vault_a), DEPOSIT - FUNDS);
+    assert_eq!(remaining(&svm, &grant.grant), 0);
+}
+
+/// A called program cannot use the grant vault signature on the vault or another grant vault.
+#[test]
+fn attack_call_take_from_vault_or_other_grant_vault() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let other = call_grant(&mut svm, &pooled, 1);
+
+    for source in [pooled.vault_a, other.grant_vault_a] {
+        let take = take_more_ix(
+            &grant.grant_vault,
+            &pooled.pool.mint_a,
+            &source,
+            &pooled.pool.pool_a,
+            1,
+        );
+        assert_token_error(
+            call(&mut svm, &pooled, &grant, take),
+            TokenError::OwnerMismatch,
+        );
+    }
+    assert_grant_untouched(&svm, &grant);
+    assert_grant_untouched(&svm, &other);
+    assert_eq!(token_balance(&svm, &pooled.vault_a), DEPOSIT - 2 * FUNDS);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 0);
+}
+
+/// A router forwarding the grant vault signature reaches neither the vault nor another grant vault.
+#[test]
+fn attack_call_router_forward_reaches_only_grant_vault() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let other = call_grant(&mut svm, &pooled, 1);
+
+    for source in [pooled.vault_a, other.grant_vault_a] {
+        let transfer = transfer_a_ix(&pooled, &grant, &source, 1);
+        assert_token_error(
+            call(&mut svm, &pooled, &grant, forward_ix(transfer)),
+            TokenError::OwnerMismatch,
+        );
+    }
+    assert_grant_untouched(&svm, &grant);
+    assert_grant_untouched(&svm, &other);
+    assert_eq!(token_balance(&svm, &pooled.vault_a), DEPOSIT - 2 * FUNDS);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 0);
+}
+
+/// A router forwarding to the token program is held to the grant's caps.
+#[test]
+fn attack_call_router_forward_bounded_by_caps() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let transfer = transfer_a_ix(&pooled, &grant, &grant.grant_vault_a, FUNDS);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, forward_ix(transfer)),
+        CustodyError::PerCallCapExceeded,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(token_balance(&svm, &pooled.pool.pool_a), 0);
+}
+
+/// A called program cannot withdraw the excess lamports of a grant vault Token-2022 account.
+#[test]
+fn attack_call_withdraw_excess_lamports_token_2022() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let (_, grant_vault_2022) = deposit_token_2022(&mut svm, &grant.grant_vault, DEPOSIT);
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &grant_vault_2022, DEPOSIT);
+    let lamports = balance(&svm, &grant_vault_2022);
+    let thief = Pubkey::new_unique();
+    let withdraw = withdraw_excess_lamports_ix(&grant.grant_vault, &grant_vault_2022, &thief);
+
+    assert_custody_error(
+        call(&mut svm, &pooled, &grant, withdraw),
+        CustodyError::UnexpectedOutflow,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(balance(&svm, &grant_vault_2022), lamports);
+    assert_eq!(token_balance(&svm, &grant_vault_2022), DEPOSIT);
+    assert_eq!(balance(&svm, &thief), 0);
+}
+
+/// A called program cannot sync the excess lamports of a grant vault native account into tokens.
+#[test]
+fn attack_call_sync_native_excess_lamports() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    create_native_mint(&mut svm);
+    let grant_vault_native = create_ata(
+        &mut svm,
+        &pooled.fixture.owner,
+        &native_mint::ID,
+        &grant.grant_vault,
+    );
+    let depositor = funded_keypair(&mut svm);
+    transfer_sol(&mut svm, &depositor, &grant_vault_native, DEPOSIT);
+    let lamports = balance(&svm, &grant_vault_native);
+
+    assert_custody_error(
+        call(
+            &mut svm,
+            &pooled,
+            &grant,
+            sync_native_ix(&grant_vault_native),
+        ),
+        CustodyError::UnexpectedOutflow,
+    );
+    assert_call_refused(&svm, &pooled, &grant);
+    assert_eq!(balance(&svm, &grant_vault_native), lamports);
+    assert_eq!(token_balance(&svm, &grant_vault_native), 0);
 }

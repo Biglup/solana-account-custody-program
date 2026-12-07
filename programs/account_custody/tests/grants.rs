@@ -6,37 +6,10 @@ use account_custody::{CustodyAccount, CustodyError, Grant, IssueGrantParams, MAX
 use anchor_lang::{error::ErrorCode, prelude::Pubkey};
 use common::*;
 use litesvm::LiteSVM;
-use solana_keypair::Keypair;
 use solana_signer::Signer;
 
 /// Seconds between issuance and the expiry of the test grants.
 const LIFETIME: i64 = 3_600;
-
-/// An account with two devices.
-struct Fixture {
-    /// Owner, also the first device.
-    owner: Keypair,
-    /// Device that is not the owner.
-    second_device: Keypair,
-    /// Address of the account.
-    address: Pubkey,
-    /// Vault of the account.
-    vault: Pubkey,
-}
-
-/// Creates an account controlled by its owner and a second device.
-fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
-    let owner = funded_keypair(svm);
-    let second_device = funded_keypair(svm);
-    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()]);
-    let (vault, _) = vault_pda(&address);
-    Fixture {
-        owner,
-        second_device,
-        address,
-        vault,
-    }
-}
 
 /// Returns the terms of a SOL grant to a new grantee that expires after [`LIFETIME`].
 fn sol_params(svm: &LiteSVM) -> IssueGrantParams {
@@ -145,6 +118,26 @@ fn accepts_max_recipients() {
 
     let grant: Grant = fetch(&svm, &address);
     assert_eq!(grant.recipients, params.recipients);
+}
+
+#[test]
+fn rejects_grant_address_not_at_next_grant_id() {
+    let mut svm = setup();
+    let fixture = account_with_two_devices(&mut svm);
+    let ix = issue_grant_ix(
+        &fixture.owner.pubkey(),
+        &fixture.owner.pubkey(),
+        &fixture.address,
+        1,
+        sol_params(&svm),
+    );
+
+    assert_anchor_error(
+        send(&mut svm, &[ix], &fixture.owner, &[]),
+        ErrorCode::ConstraintSeeds,
+    );
+    let account: CustodyAccount = fetch(&svm, &fixture.address);
+    assert_eq!(account.next_grant_id, 0);
 }
 
 #[test]

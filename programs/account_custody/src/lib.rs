@@ -2,9 +2,9 @@
 //!
 //! Each user owns one permanent account: a vault address that anyone can
 //! deposit SOL or SPL tokens to, controlled by up to [`MAX_DEVICES`] device
-//! keys with full authority. Devices issue grants that let agent keys move one asset
-//! out of the vault within a per call cap, a remaining cap, an expiry and an
-//! optional recipient list.
+//! keys with full authority. Devices issue grants that let agent keys move
+//! one asset out of the vault within a per call cap, a remaining cap, an
+//! expiry and an optional recipient list.
 
 pub mod constants;
 pub mod errors;
@@ -62,5 +62,17 @@ pub mod account_custody {
     /// device may sign.
     pub fn revoke_all_grants(ctx: Context<RevokeAllGrants>) -> Result<()> {
         instructions::revoke_all_grants::handle_revoke_all_grants(ctx)
+    }
+
+    /// Transfers `amount` lamports from the vault to a system account under a
+    /// SOL grant. Only the grantee may sign.
+    pub fn spend_sol(ctx: Context<SpendSol>, amount: u64) -> Result<()> {
+        instructions::spend_sol::handle_spend_sol(ctx, amount)
+    }
+
+    /// Transfers `amount` tokens from the vault token account to a token
+    /// account of the same mint under a token grant. Only the grantee may sign.
+    pub fn spend_token(ctx: Context<SpendToken>, amount: u64) -> Result<()> {
+        instructions::spend_token::handle_spend_token(ctx, amount)
     }
 }

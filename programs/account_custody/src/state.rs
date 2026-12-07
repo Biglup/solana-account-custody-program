@@ -85,6 +85,41 @@ impl Grant {
     pub fn is_live(&self, account: &CustodyAccount, now: i64) -> bool {
         self.generation == account.generation && now <= self.expires_at
     }
+
+    /// Lowers the remaining cap by `amount` sent to `recipient` at unix
+    /// timestamp `now`.
+    ///
+    /// The grant must be live, `amount` must be greater than zero and within
+    /// both caps, and `recipient` must be listed when the list is not empty.
+    pub fn spend(
+        &mut self,
+        account: &CustodyAccount,
+        now: i64,
+        amount: u64,
+        recipient: &Pubkey,
+    ) -> Result<()> {
+        require!(
+            self.generation == account.generation,
+            CustodyError::GrantDead
+        );
+        require!(now <= self.expires_at, CustodyError::GrantExpired);
+        require!(amount > 0, CustodyError::ZeroAmount);
+        require!(
+            amount <= self.per_call_cap,
+            CustodyError::PerCallCapExceeded
+        );
+        require!(
+            self.recipients.is_empty() || self.recipients.contains(recipient),
+            CustodyError::RecipientNotAllowed
+        );
+
+        self.remaining = self
+            .remaining
+            .checked_sub(amount)
+            .ok_or(CustodyError::CapExceeded)?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -140,5 +175,39 @@ mod tests {
     #[test]
     fn dead_on_generation_mismatch() {
         assert!(!grant(2).is_live(&account(3), EXPIRES_AT - 1));
+    }
+
+    #[test]
+    fn spend_lowers_remaining() {
+        let mut grant = grant(0);
+        grant.remaining = 5;
+        grant.per_call_cap = 3;
+
+        grant
+            .spend(&account(0), EXPIRES_AT, 3, &Pubkey::new_unique())
+            .expect("spend failed");
+
+        assert_eq!(grant.remaining, 2);
+    }
+
+    #[test]
+    fn spend_refuses_more_than_remaining() {
+        let mut grant = grant(0);
+        grant.remaining = 2;
+        grant.per_call_cap = 3;
+
+        let result = grant.spend(&account(0), EXPIRES_AT, 3, &Pubkey::new_unique());
+
+        assert_eq!(result, Err(CustodyError::CapExceeded.into()));
+        assert_eq!(grant.remaining, 2);
+    }
+
+    #[test]
+    fn spend_refuses_dead_grant_before_expiry_check() {
+        let mut grant = grant(0);
+
+        let result = grant.spend(&account(1), EXPIRES_AT + 1, 1, &Pubkey::new_unique());
+
+        assert_eq!(result, Err(CustodyError::GrantDead.into()));
     }
 }

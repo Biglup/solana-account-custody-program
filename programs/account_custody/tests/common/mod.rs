@@ -97,6 +97,32 @@ pub fn send(
     result
 }
 
+/// An account with two devices.
+pub struct Fixture {
+    /// Owner, also the first device.
+    pub owner: Keypair,
+    /// Device that is not the owner.
+    pub second_device: Keypair,
+    /// Address of the account.
+    pub address: Pubkey,
+    /// Vault of the account.
+    pub vault: Pubkey,
+}
+
+/// Creates an account controlled by its owner and a second device.
+pub fn account_with_two_devices(svm: &mut LiteSVM) -> Fixture {
+    let owner = funded_keypair(svm);
+    let second_device = funded_keypair(svm);
+    let address = create_account(svm, &owner, vec![owner.pubkey(), second_device.pubkey()]);
+    let (vault, _) = vault_pda(&address);
+    Fixture {
+        owner,
+        second_device,
+        address,
+        vault,
+    }
+}
+
 /// Builds a `create_account` instruction.
 pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -> Instruction {
     program_ix(
@@ -216,6 +242,52 @@ pub fn close_grant_ix(device: &Pubkey, account: &Pubkey, grant: &Pubkey) -> Inst
     )
 }
 
+/// Builds a `spend_sol` instruction under `grant`, signed by `grantee`.
+pub fn spend_sol_ix(
+    grantee: &Pubkey,
+    account: &Pubkey,
+    grant: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::SpendSol {
+            grantee: *grantee,
+            account: *account,
+            vault: vault_pda(account).0,
+            grant: *grant,
+            destination: *destination,
+            system_program: system_program::ID,
+        },
+        instruction::SpendSol { amount },
+    )
+}
+
+/// Builds a `spend_token` instruction under `grant`, signed by `grantee`.
+pub fn spend_token_ix(
+    grantee: &Pubkey,
+    account: &Pubkey,
+    grant: &Pubkey,
+    mint: &Pubkey,
+    source: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::SpendToken {
+            grantee: *grantee,
+            account: *account,
+            vault: vault_pda(account).0,
+            grant: *grant,
+            mint: *mint,
+            source: *source,
+            destination: *destination,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        instruction::SpendToken { amount },
+    )
+}
+
 /// Builds a `revoke_all_grants` instruction signed by `device`.
 pub fn revoke_all_grants_ix(device: &Pubkey, account: &Pubkey) -> Instruction {
     program_ix(
@@ -274,6 +346,17 @@ pub fn mint_to(
         .owner(authority)
         .send()
         .expect("mint to failed");
+}
+
+/// Creates a mint and deposits `amount` of it to `vault`.
+///
+/// Returns the mint and the vault token account.
+pub fn deposit_tokens(svm: &mut LiteSVM, vault: &Pubkey, amount: u64) -> (Pubkey, Pubkey) {
+    let issuer = funded_keypair(svm);
+    let mint = create_mint(svm, &issuer, &issuer.pubkey(), 6);
+    let vault_ata = create_ata(svm, &issuer, &mint, vault);
+    mint_to(svm, &issuer, &mint, &issuer, &vault_ata, amount);
+    (mint, vault_ata)
 }
 
 /// Returns the token amount held by `token_account`.

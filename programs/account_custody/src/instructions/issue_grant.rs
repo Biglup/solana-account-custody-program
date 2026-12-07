@@ -3,7 +3,7 @@
 use anchor_lang::prelude::*;
 
 use crate::{
-    constants::{ACCOUNT_SEED, GRANT_SEED, MAX_RECIPIENTS},
+    constants::{ACCOUNT_SEED, FORBIDDEN_PROGRAMS, GRANT_SEED, MAX_PROGRAMS, MAX_RECIPIENTS},
     errors::CustodyError,
     state::{is_distinct, CustodyAccount, Grant},
 };
@@ -23,6 +23,8 @@ pub struct IssueGrantParams {
     pub expires_at: i64,
     /// Allowed recipients. Empty allows any recipient.
     pub recipients: Vec<Pubkey>,
+    /// Programs the grantee may call with the vault as signer. Empty allows no calls.
+    pub programs: Vec<Pubkey>,
 }
 
 /// Accounts of the `issue_grant` instruction.
@@ -58,6 +60,8 @@ pub struct IssueGrant<'info> {
 ///
 /// The per call cap must be greater than zero and at most the cap, the expiry
 /// in the future and the recipients at most [`MAX_RECIPIENTS`] distinct keys.
+/// The programs must be at most [`MAX_PROGRAMS`] distinct keys, none of them
+/// in [`FORBIDDEN_PROGRAMS`], and only a token grant may list any.
 pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) -> Result<()> {
     require!(
         params.per_call_cap > 0 && params.per_call_cap <= params.cap,
@@ -75,6 +79,25 @@ pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) ->
         is_distinct(&params.recipients),
         CustodyError::DuplicateRecipient
     );
+    require!(
+        params.programs.len() <= MAX_PROGRAMS,
+        CustodyError::TooManyPrograms
+    );
+    require!(
+        is_distinct(&params.programs),
+        CustodyError::DuplicateProgram
+    );
+    require!(
+        params.programs.is_empty() || params.mint.is_some(),
+        CustodyError::CallsNeedTokenGrant
+    );
+    require!(
+        params
+            .programs
+            .iter()
+            .all(|program| !FORBIDDEN_PROGRAMS.contains(program)),
+        CustodyError::ForbiddenProgram
+    );
 
     let account = &mut ctx.accounts.account;
     ctx.accounts.grant.set_inner(Grant {
@@ -87,6 +110,7 @@ pub fn handle_issue_grant(ctx: Context<IssueGrant>, params: IssueGrantParams) ->
         remaining: params.cap,
         expires_at: params.expires_at,
         recipients: params.recipients,
+        programs: params.programs,
         bump: ctx.bumps.grant,
     });
     account.next_grant_id = account

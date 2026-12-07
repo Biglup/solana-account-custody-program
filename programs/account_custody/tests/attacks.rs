@@ -54,6 +54,7 @@ fn grant_with_caps(
         cap,
         expires_at: now(svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let grant = issue_grant(svm, &fixture.owner, &fixture.address, 0, params);
     Granted {
@@ -394,6 +395,7 @@ fn attack_pda_spoofing_grant_of_another_account_at_issue() {
         cap: CAP,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &fixture.owner.pubkey(),
@@ -428,6 +430,7 @@ fn attack_pda_spoofing_grant_at_keypair_address() {
         cap: CAP,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &fixture.owner.pubkey(),
@@ -525,6 +528,7 @@ fn attack_missing_signer_device_on_issue_grant() {
         cap: u64::MAX,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &victim.owner.pubkey(),
@@ -736,6 +740,7 @@ fn attack_token_substitution_destination_of_another_mint_for_listed_recipient() 
         cap: CAP,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![recipient],
+        programs: vec![],
     };
     let grant = issue_grant(&mut svm, &fixture.owner, &fixture.address, 0, params);
     let destination = create_ata(&mut svm, &grantee, &other_mint, &recipient);
@@ -895,6 +900,7 @@ fn attack_closed_grant_revival_reissue_at_closed_id() {
         cap: CAP,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &owner.pubkey(),
@@ -1028,6 +1034,7 @@ fn attack_arithmetic_next_grant_id_cannot_wrap() {
         cap: CAP,
         expires_at: now(&svm) + LIFETIME,
         recipients: vec![],
+        programs: vec![],
     };
     let ix = issue_grant_ix(
         &fixture.owner.pubkey(),

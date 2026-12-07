@@ -13,7 +13,7 @@ Why a custom program rather than an existing one is recorded in
 | --- | --- | --- |
 | `CustodyAccount` | Program owned, Anchor account | `owner`, `devices`, `generation`, `next_grant_id`, its bump and the vault bump |
 | Vault | System account with no data | The SOL. It is the authority of the vault's associated token accounts |
-| `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, its bump |
+| `Grant` | Program owned, Anchor account | `account`, `id`, `grantee`, `generation`, `mint`, `per_call_cap`, `remaining`, `expires_at`, `recipients`, `programs`, its bump |
 | Vault token account | SPL Token associated token account | The tokens of one mint |
 
 The structs are in [state.rs](../programs/account_custody/src/state.rs).
@@ -56,11 +56,18 @@ checks it against the account's vault seeds and stored vault bump.
 | `set_devices` | Device | Signer is a device; 1 to 8 distinct devices | Replaces the device list |
 | `withdraw_sol` | Device | Signer is a device | Transfers lamports from the vault to any address |
 | `withdraw_token` | Device | Signer is a device; source is the vault's associated token account for the mint; destination has the same mint | Transfers tokens to the destination |
-| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients | Creates the grant under the current generation and raises `next_grant_id` |
+| `issue_grant` | Device, payer | Signer is a device; grant address derives from `next_grant_id`; both caps greater than zero; the per call cap must not exceed the cap; expiry in the future; at most 8 distinct recipients; at most 4 distinct programs; programs only on a token grant; no forbidden program | Creates the grant under the current generation and raises `next_grant_id` |
 | `close_grant` | Device | Signer is a device; the grant's `account` is this account | Deletes the grant and moves its rent to the vault |
 | `revoke_all_grants` | Device | Signer is a device | Raises `generation` by one |
 | `spend_sol` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is for SOL; destination is a system account; the spend rules | Lowers `remaining` and transfers lamports to the destination |
 | `spend_token` | Grantee | The grant's `account` is this account; signer is the grantee; the grant is for this mint; source is the vault's associated token account for the mint; destination has the same mint; the spend rules | Lowers `remaining` and transfers tokens to the destination |
+
+`issue_grant` checks the program list after the recipients, in this
+order: at most `MAX_PROGRAMS` entries (`TooManyPrograms`), no duplicates
+(`DuplicateProgram`), a non empty list only on a token grant
+(`CallsNeedTokenGrant`), and no entry in `FORBIDDEN_PROGRAMS`
+(`ForbiddenProgram`). Both constants are in
+[constants.rs](../programs/account_custody/src/constants.rs).
 
 The spend rules live in `Grant::spend` and run in this order:
 

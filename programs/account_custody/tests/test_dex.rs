@@ -14,7 +14,7 @@ use litesvm::LiteSVM;
 use litesvm_token::{get_spl_account, spl_token::state::Account as TokenAccount};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
-use test_dex::{DexError, ID as TEST_DEX_ID, RATE};
+use test_dex::{DexError, ID as TEST_DEX_ID, OVERCHARGE, RATE};
 
 /// Tokens of mint A, and of mint B, given to the user.
 const USER_TOKENS: u64 = 1_000_000;
@@ -136,9 +136,12 @@ fn take_more_takes_twice_the_amount() {
 
     assert_eq!(
         token_balance(&svm, &trader.user_a),
-        USER_TOKENS - 2 * AMOUNT
+        USER_TOKENS - OVERCHARGE * AMOUNT
     );
-    assert_eq!(token_balance(&svm, &trader.pool.pool_a), 2 * AMOUNT);
+    assert_eq!(
+        token_balance(&svm, &trader.pool.pool_a),
+        OVERCHARGE * AMOUNT
+    );
 }
 
 #[test]

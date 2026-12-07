@@ -76,3 +76,69 @@ pub struct Grant {
     /// Bump of the grant PDA.
     pub bump: u8,
 }
+
+impl Grant {
+    /// Returns whether the grant can be spent at unix timestamp `now`.
+    ///
+    /// A grant is live while it was issued under the account's current
+    /// generation and `now` is not past its expiry.
+    pub fn is_live(&self, account: &CustodyAccount, now: i64) -> bool {
+        self.generation == account.generation && now <= self.expires_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Expiry of every test grant.
+    const EXPIRES_AT: i64 = 1_000;
+
+    /// Returns an account at `generation`.
+    fn account(generation: u64) -> CustodyAccount {
+        CustodyAccount {
+            owner: Pubkey::new_unique(),
+            devices: vec![],
+            generation,
+            next_grant_id: 0,
+            bump: 0,
+            vault_bump: 0,
+        }
+    }
+
+    /// Returns a grant issued under `generation` that expires at [`EXPIRES_AT`].
+    fn grant(generation: u64) -> Grant {
+        Grant {
+            account: Pubkey::new_unique(),
+            id: 0,
+            grantee: Pubkey::new_unique(),
+            generation,
+            mint: None,
+            per_call_cap: 1,
+            remaining: 1,
+            expires_at: EXPIRES_AT,
+            recipients: vec![],
+            bump: 0,
+        }
+    }
+
+    #[test]
+    fn live_before_expiry() {
+        assert!(grant(2).is_live(&account(2), EXPIRES_AT - 1));
+    }
+
+    #[test]
+    fn live_at_expiry() {
+        assert!(grant(2).is_live(&account(2), EXPIRES_AT));
+    }
+
+    #[test]
+    fn dead_after_expiry() {
+        assert!(!grant(2).is_live(&account(2), EXPIRES_AT + 1));
+    }
+
+    #[test]
+    fn dead_on_generation_mismatch() {
+        assert!(!grant(2).is_live(&account(3), EXPIRES_AT - 1));
+    }
+}

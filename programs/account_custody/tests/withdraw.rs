@@ -158,6 +158,7 @@ fn rejects_stranger_token_withdrawal() {
         send(&mut svm, &[ix], &stranger, &[]),
         CustodyError::NotDevice,
     );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT_TOKENS);
 }
 
 #[test]
@@ -180,6 +181,7 @@ fn rejects_mint_not_matching_vault_token_account() {
         send(&mut svm, &[ix], &fixture.owner, &[]),
         ErrorCode::ConstraintAssociated,
     );
+    assert_eq!(token_balance(&svm, &vault_ata), DEPOSIT_TOKENS);
 }
 
 #[test]

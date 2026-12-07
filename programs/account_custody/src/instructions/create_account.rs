@@ -31,7 +31,8 @@ pub struct CreateAccount<'info> {
 
 /// Initializes the account with `devices`, generation 0 and no grants issued.
 ///
-/// The device list must hold 1 to 8 distinct keys and include the owner.
+/// The device list must hold 1 to [`MAX_DEVICES`](crate::constants::MAX_DEVICES)
+/// distinct keys and include the owner.
 pub fn handle_create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) -> Result<()> {
     CustodyAccount::validate_devices(&devices)?;
     require!(

@@ -21,8 +21,8 @@ pub struct SetDevices<'info> {
 
 /// Replaces the device list with `devices`.
 ///
-/// The new list must hold 1 to 8 distinct keys. Removed devices lose their
-/// authority at once.
+/// The new list must hold 1 to [`MAX_DEVICES`](crate::constants::MAX_DEVICES)
+/// distinct keys. Removed devices lose their authority at once.
 pub fn handle_set_devices(ctx: Context<SetDevices>, devices: Vec<Pubkey>) -> Result<()> {
     CustodyAccount::validate_devices(&devices)?;
     ctx.accounts.account.devices = devices;

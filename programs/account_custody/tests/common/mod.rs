@@ -5,7 +5,8 @@
 #![allow(dead_code, clippy::result_large_err)]
 
 use account_custody::{
-    accounts, instruction, CustodyError, ACCOUNT_SEED, GRANT_SEED, ID as PROGRAM_ID, VAULT_SEED,
+    accounts, instruction, CustodyError, IssueGrantParams, ACCOUNT_SEED, GRANT_SEED,
+    ID as PROGRAM_ID, VAULT_SEED,
 };
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
@@ -59,13 +60,12 @@ pub fn vault_pda(account: &Pubkey) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[VAULT_SEED, account.as_ref()], &PROGRAM_ID)
 }
 
-/// Derives the PDA of grant `id` of `account`.
-pub fn grant_pda(account: &Pubkey, id: u64) -> Pubkey {
+/// Derives the PDA of grant `id` of `account` and its bump.
+pub fn grant_pda(account: &Pubkey, id: u64) -> (Pubkey, u8) {
     Pubkey::find_program_address(
         &[GRANT_SEED, account.as_ref(), &id.to_le_bytes()],
         &PROGRAM_ID,
     )
-    .0
 }
 
 /// Builds an instruction of the program from its accounts and arguments.
@@ -167,6 +167,63 @@ pub fn withdraw_token_ix(
             token_program: TOKEN_PROGRAM_ID,
         },
         instruction::WithdrawToken { amount },
+    )
+}
+
+/// Builds an `issue_grant` instruction for grant `id`, signed by `device` and paid by `payer`.
+pub fn issue_grant_ix(
+    device: &Pubkey,
+    payer: &Pubkey,
+    account: &Pubkey,
+    id: u64,
+    params: IssueGrantParams,
+) -> Instruction {
+    program_ix(
+        accounts::IssueGrant {
+            device: *device,
+            payer: *payer,
+            account: *account,
+            grant: grant_pda(account, id).0,
+            system_program: system_program::ID,
+        },
+        instruction::IssueGrant { params },
+    )
+}
+
+/// Issues grant `id` of `account` with `params`, signed and paid by `device`.
+pub fn issue_grant(
+    svm: &mut LiteSVM,
+    device: &Keypair,
+    account: &Pubkey,
+    id: u64,
+    params: IssueGrantParams,
+) -> Pubkey {
+    let ix = issue_grant_ix(&device.pubkey(), &device.pubkey(), account, id, params);
+    send(svm, &[ix], device, &[]).expect("issue_grant failed");
+    grant_pda(account, id).0
+}
+
+/// Builds a `close_grant` instruction signed by `device`.
+pub fn close_grant_ix(device: &Pubkey, account: &Pubkey, grant: &Pubkey) -> Instruction {
+    program_ix(
+        accounts::CloseGrant {
+            device: *device,
+            account: *account,
+            vault: vault_pda(account).0,
+            grant: *grant,
+        },
+        instruction::CloseGrant {},
+    )
+}
+
+/// Builds a `revoke_all_grants` instruction signed by `device`.
+pub fn revoke_all_grants_ix(device: &Pubkey, account: &Pubkey) -> Instruction {
+    program_ix(
+        accounts::RevokeAllGrants {
+            device: *device,
+            account: *account,
+        },
+        instruction::RevokeAllGrants {},
     )
 }
 

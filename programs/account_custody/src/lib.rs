@@ -29,4 +29,20 @@ pub mod account_custody {
     pub fn create_account(ctx: Context<CreateAccount>, devices: Vec<Pubkey>) -> Result<()> {
         instructions::create_account::handle_create_account(ctx, devices)
     }
+
+    /// Replaces the account's device list with `devices`. Any device may sign.
+    pub fn set_devices(ctx: Context<SetDevices>, devices: Vec<Pubkey>) -> Result<()> {
+        instructions::set_devices::handle_set_devices(ctx, devices)
+    }
+
+    /// Transfers `amount` lamports from the vault to any address. Any device may sign.
+    pub fn withdraw_sol(ctx: Context<WithdrawSol>, amount: u64) -> Result<()> {
+        instructions::withdraw_sol::handle_withdraw_sol(ctx, amount)
+    }
+
+    /// Transfers `amount` tokens from the vault token account to any token
+    /// account of the same mint. Any device may sign.
+    pub fn withdraw_token(ctx: Context<WithdrawToken>, amount: u64) -> Result<()> {
+        instructions::withdraw_token::handle_withdraw_token(ctx, amount)
+    }
 }

@@ -8,13 +8,16 @@ use account_custody::{
     accounts, instruction, CustodyError, ACCOUNT_SEED, GRANT_SEED, ID as PROGRAM_ID, VAULT_SEED,
 };
 use anchor_lang::{
-    error::ERROR_CODE_OFFSET,
+    error::{ErrorCode, ERROR_CODE_OFFSET},
     prelude::Pubkey,
     solana_program::instruction::{error::InstructionError, Instruction},
     system_program, AccountDeserialize, InstructionData, ToAccountMetas,
 };
 use litesvm::{types::TransactionResult, LiteSVM};
-use litesvm_token::{get_spl_account, spl_token::state::Account as TokenAccount};
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{state::Account as TokenAccount, ID as TOKEN_PROGRAM_ID},
+};
 use solana_clock::Clock;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -46,14 +49,14 @@ pub fn funded_keypair(svm: &mut LiteSVM) -> Keypair {
     keypair
 }
 
-/// Derives the account PDA of `owner`.
-pub fn account_pda(owner: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(&[ACCOUNT_SEED, owner.as_ref()], &PROGRAM_ID).0
+/// Derives the account PDA of `owner` and its bump.
+pub fn account_pda(owner: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[ACCOUNT_SEED, owner.as_ref()], &PROGRAM_ID)
 }
 
-/// Derives the vault PDA of `account`.
-pub fn vault_pda(account: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(&[VAULT_SEED, account.as_ref()], &PROGRAM_ID).0
+/// Derives the vault PDA of `account` and its bump.
+pub fn vault_pda(account: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[VAULT_SEED, account.as_ref()], &PROGRAM_ID)
 }
 
 /// Derives the PDA of grant `id` of `account`.
@@ -100,7 +103,7 @@ pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -
         accounts::CreateAccount {
             owner: *owner,
             payer: *payer,
-            account: account_pda(owner),
+            account: account_pda(owner).0,
             system_program: system_program::ID,
         },
         instruction::CreateAccount { devices },
@@ -111,7 +114,60 @@ pub fn create_account_ix(owner: &Pubkey, payer: &Pubkey, devices: Vec<Pubkey>) -
 pub fn create_account(svm: &mut LiteSVM, owner: &Keypair, devices: Vec<Pubkey>) -> Pubkey {
     let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), devices);
     send(svm, &[ix], owner, &[]).expect("create_account failed");
-    account_pda(&owner.pubkey())
+    account_pda(&owner.pubkey()).0
+}
+
+/// Builds a `set_devices` instruction signed by `device`.
+pub fn set_devices_ix(device: &Pubkey, account: &Pubkey, devices: Vec<Pubkey>) -> Instruction {
+    program_ix(
+        accounts::SetDevices {
+            device: *device,
+            account: *account,
+        },
+        instruction::SetDevices { devices },
+    )
+}
+
+/// Builds a `withdraw_sol` instruction signed by `device`.
+pub fn withdraw_sol_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::WithdrawSol {
+            device: *device,
+            account: *account,
+            vault: vault_pda(account).0,
+            destination: *destination,
+            system_program: system_program::ID,
+        },
+        instruction::WithdrawSol { amount },
+    )
+}
+
+/// Builds a `withdraw_token` instruction signed by `device`.
+pub fn withdraw_token_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    mint: &Pubkey,
+    source: &Pubkey,
+    destination: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::WithdrawToken {
+            device: *device,
+            account: *account,
+            vault: vault_pda(account).0,
+            mint: *mint,
+            source: *source,
+            destination: *destination,
+            token_program: TOKEN_PROGRAM_ID,
+        },
+        instruction::WithdrawToken { amount },
+    )
 }
 
 /// Reads and deserializes a program account.
@@ -184,7 +240,16 @@ pub fn warp_to(svm: &mut LiteSVM, unix_timestamp: i64) {
 
 /// Asserts that `result` failed with the program error `expected`.
 pub fn assert_custody_error(result: TransactionResult, expected: CustodyError) {
-    let code = ERROR_CODE_OFFSET + expected as u32;
+    assert_error_code(result, ERROR_CODE_OFFSET + expected as u32);
+}
+
+/// Asserts that `result` failed with the Anchor framework error `expected`.
+pub fn assert_anchor_error(result: TransactionResult, expected: ErrorCode) {
+    assert_error_code(result, expected as u32);
+}
+
+/// Asserts that `result` failed with the custom error `code`.
+fn assert_error_code(result: TransactionResult, code: u32) {
     match result {
         Err(failed) => assert!(
             matches!(

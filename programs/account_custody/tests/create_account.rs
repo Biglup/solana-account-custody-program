@@ -3,10 +3,11 @@
 mod common;
 
 use account_custody::{CustodyAccount, CustodyError, MAX_DEVICES};
-use anchor_lang::prelude::Pubkey;
+use anchor_lang::{prelude::Pubkey, solana_program::instruction::error::InstructionError};
 use common::*;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
+use solana_transaction_error::TransactionError;
 
 #[test]
 fn creates_account_paid_by_owner() {
@@ -18,14 +19,8 @@ fn creates_account_paid_by_owner() {
     let address = create_account(&mut svm, &owner, devices.clone());
 
     let account: CustodyAccount = fetch(&svm, &address);
-    let (_, bump) = Pubkey::find_program_address(
-        &[account_custody::ACCOUNT_SEED, owner.pubkey().as_ref()],
-        &account_custody::ID,
-    );
-    let (_, vault_bump) = Pubkey::find_program_address(
-        &[account_custody::VAULT_SEED, address.as_ref()],
-        &account_custody::ID,
-    );
+    let (_, bump) = account_pda(&owner.pubkey());
+    let (_, vault_bump) = vault_pda(&address);
     assert_eq!(account.owner, owner.pubkey());
     assert_eq!(account.devices, devices);
     assert_eq!(account.generation, 0);
@@ -43,7 +38,7 @@ fn creates_account_paid_by_separate_payer() {
 
     send(&mut svm, &[ix], &payer, &[&owner]).expect("create_account failed");
 
-    let account: CustodyAccount = fetch(&svm, &account_pda(&owner.pubkey()));
+    let account: CustodyAccount = fetch(&svm, &account_pda(&owner.pubkey()).0);
     assert_eq!(account.owner, owner.pubkey());
     assert_eq!(account.devices, vec![owner.pubkey()]);
     assert_eq!(balance(&svm, &owner.pubkey()), 0);
@@ -118,7 +113,17 @@ fn rejects_second_account_for_same_owner() {
     create_account(&mut svm, &owner, vec![owner.pubkey()]);
     let ix = create_account_ix(&owner.pubkey(), &owner.pubkey(), vec![owner.pubkey()]);
 
-    assert!(send(&mut svm, &[ix], &owner, &[]).is_err());
+    let failed = send(&mut svm, &[ix], &owner, &[]).expect_err("second account was created");
+
+    assert_eq!(
+        failed.err,
+        TransactionError::InstructionError(0, InstructionError::Custom(0))
+    );
+    assert!(failed
+        .meta
+        .logs
+        .iter()
+        .any(|log| log.contains("already in use")));
 }
 
 #[test]
@@ -126,7 +131,7 @@ fn vault_receives_plain_sol_deposit() {
     let mut svm = setup();
     let owner = funded_keypair(&mut svm);
     let address = create_account(&mut svm, &owner, vec![owner.pubkey()]);
-    let vault = vault_pda(&address);
+    let (vault, _) = vault_pda(&address);
     let depositor = funded_keypair(&mut svm);
 
     transfer_sol(&mut svm, &depositor, &vault, 1_000_000_000);
@@ -139,7 +144,7 @@ fn vault_receives_plain_token_deposit() {
     let mut svm = setup();
     let owner = funded_keypair(&mut svm);
     let address = create_account(&mut svm, &owner, vec![owner.pubkey()]);
-    let vault = vault_pda(&address);
+    let (vault, _) = vault_pda(&address);
     let depositor = funded_keypair(&mut svm);
     let mint = create_mint(&mut svm, &depositor, &depositor.pubkey(), 6);
     let vault_ata = create_ata(&mut svm, &depositor, &mint, &vault);

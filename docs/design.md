@@ -175,7 +175,8 @@ first in each instruction handler, in this order:
 
 1. When `passkeys` is not empty, each approval passes the checks of
    [Passkeys](#passkeys), and the key its secp256r1 instruction verifies
-   is a `Secp256r1` device of the account (`NotDevice`). The account's `nonce` then rises by one.
+   is a `Secp256r1` device of the account (`NotDevice`). The account's
+   `nonce` then rises by one.
 2. `CustodyAccount::approvals` counts the `Ed25519` devices of the
    account found among the signers and the `Secp256r1` devices found
    among the passkey keys. Each device counts once, so a key passed in
@@ -228,6 +229,8 @@ devices are all passkeys cannot act there.
 The challenge the passkey signs binds the approval to this program, the
 account, the account's current `nonce`, the approval's `valid_until`,
 the instruction and its accounts with their signer and writable flags.
+It does not bind the cluster, since the program cannot read the genesis
+hash; see [Security](security.md#known-limitations).
 With `||` for concatenation and
 `sha256` for SHA-256, it is:
 
@@ -421,37 +424,37 @@ through the instructions sysvar, and checks, in this order:
 
 1. The program runs at the transaction's top level: the runtime's stack
    height is `TRANSACTION_LEVEL_STACK_HEIGHT`, so no program called it
-   (`PasskeyNotTopLevel`).
-2. The instruction the instructions sysvar shows as current belongs to
-   this program (`PasskeyNotTopLevel`).
+   (`PasskeyNotTopLevel`). The instruction the instructions sysvar shows
+   as current is then the one being executed, which Anchor's entry
+   point refuses to run under another program id.
 
 Then for each approval:
 
-3. `valid_until` has not passed: the cluster clock's unix timestamp is
+2. `valid_until` has not passed: the cluster clock's unix timestamp is
    at most `valid_until` (`PasskeyExpired`).
-4. `valid_until` is at most `MAX_APPROVAL_AGE`, 600 seconds, ahead of
+3. `valid_until` is at most `MAX_APPROVAL_AGE`, 600 seconds, ahead of
    the cluster clock (`PasskeyValidityTooLong`).
-5. The instruction data ends with the borsh encoding of the `passkeys`
+4. The instruction data ends with the borsh encoding of the `passkeys`
    it carries (`PasskeyChallengeMismatch`). The challenge is computed
    from what precedes it.
-6. The instruction at `precompile_index` exists and belongs to the
+5. The instruction at `precompile_index` exists and belongs to the
    secp256r1 program (`PasskeyPrecompileMissing`). It may come before or
    after the approved instruction.
-7. Its data verifies exactly one signature, and the signature, the key
+6. Its data verifies exactly one signature, and the signature, the key
    and the message offsets each name the `u16::MAX` instruction index,
    which means the instruction itself, or its own index, and the key and
    the message lie within its data (`PasskeyPrecompileInvalid`). Offsets
    into another instruction are refused, since the program reads the key
    and the message only from this one.
-8. The last 32 bytes of the verified message are
+7. The last 32 bytes of the verified message are
    `sha256(client_data_json)` (`PasskeyMessageMismatch`). The bytes
    before them are the authenticator data.
-9. The authenticator data holds at least 37 bytes and its flags byte, at
+8. The authenticator data holds at least 37 bytes and its flags byte, at
    offset 32, has the user present bit, `0x01`, set
    (`PasskeyUserNotPresent`).
-10. `client_data_json` has a `type` of `webauthn.get`
-    (`PasskeyClientDataInvalid`).
-11. Its `challenge` is the challenge above (`PasskeyChallengeMismatch`).
+9. `client_data_json` has a `type` of `webauthn.get`
+   (`PasskeyClientDataInvalid`).
+10. Its `challenge` is the challenge above (`PasskeyChallengeMismatch`).
 
 The verified key is the approving device, which `approval::approve` then
 looks up among the account's devices (`NotDevice`). The runtime itself
@@ -513,7 +516,7 @@ has no compute budget instructions and no transfer hook accounts.
 
 | Instruction | Largest arguments | Bytes | Left |
 | --- | --- | --- | --- |
-| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1101 | 131 |
+| `set_devices` | The largest list that keeps a threshold of 3 | 1101 | 131 |
 | `withdraw_sol` | | 933 | 299 |
 | `withdraw_token` | | 999 | 233 |
 | `issue_grant` | A token mint and 4 recipients, or 4 programs | 1126 | 106 |
@@ -572,40 +575,41 @@ Both have two `Ed25519` signers and one passkey, Chrome's extra field,
 instructions, the test transfer hook's accounts for `withdraw_token` and
 `fund_grant`, for `device_call` a system transfer from the grant vault,
 and for the staking instructions a stake of 2 SOL at a new index, its
-deactivation and the withdrawal of the 2 SOL. The test records the size
-of each transaction as a legacy and as a version 0 transaction with a
-lookup table, paid by the first `Ed25519` signer or by a relayer. Sizes
-above 1232 bytes are marked with `*`.
+deactivation and the withdrawal of the 2 SOL. The test checks whether
+each transaction fits 1232 bytes as a legacy and as a version 0
+transaction with a lookup table, paid by the first `Ed25519` signer or
+by a relayer. The compute budget instructions add 52 bytes and a
+relayer 96 to every transaction.
 
 Android app:
 
 | Instruction | Largest arguments | Legacy, device pays | Version 0, device pays | Legacy, relayer pays | Version 0, relayer pays |
 | --- | --- | --- | --- | --- | --- |
-| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1207 | 1181 | 1303 * | 1277 * |
-| `withdraw_sol` | | 1039 | 920 | 1135 | 1016 |
-| `withdraw_token` | 3 transfer hook accounts | 1204 | 930 | 1300 * | 1026 |
-| `issue_grant` | A token mint and 4 recipients, or 4 programs | 1232 | 1144 | 1328 * | 1240 * |
-| `renew_grant` | 4 recipients, or 4 programs | 1133 | 1076 | 1229 | 1172 |
-| `fund_grant` | 3 transfer hook accounts | 1337 * | 939 | 1433 * | 1035 |
-| `device_call` | A system transfer | 1056 | 937 | 1152 | 1033 |
-| `stake_sol` | | 1241 * | 936 | 1337 * | 1032 |
-| `deactivate_stake` | | 1068 | 918 | 1164 | 1014 |
-| `withdraw_stake` | | 1109 | 928 | 1205 | 1024 |
+| `set_devices` | The largest list that keeps a threshold of 3 | Fits | Fits | Over | Over |
+| `withdraw_sol` | | Fits | Fits | Fits | Fits |
+| `withdraw_token` | 3 transfer hook accounts | Fits | Fits | Over | Fits |
+| `issue_grant` | A token mint and 4 recipients, or 4 programs | Fits | Fits | Over | Over |
+| `renew_grant` | 4 recipients, or 4 programs | Fits | Fits | Fits | Fits |
+| `fund_grant` | 3 transfer hook accounts | Over | Fits | Over | Fits |
+| `device_call` | A system transfer | Fits | Fits | Fits | Fits |
+| `stake_sol` | | Over | Fits | Over | Fits |
+| `deactivate_stake` | | Fits | Fits | Fits | Fits |
+| `withdraw_stake` | | Fits | Fits | Fits | Fits |
 
 Cross origin frame:
 
 | Instruction | Largest arguments | Legacy, device pays | Version 0, device pays | Legacy, relayer pays | Version 0, relayer pays |
 | --- | --- | --- | --- | --- | --- |
-| `set_devices` | 2 `Ed25519` and 6 passkey devices | 1285 * | 1259 * | 1381 * | 1355 * |
-| `withdraw_sol` | | 1117 | 998 | 1213 | 1094 |
-| `withdraw_token` | 3 transfer hook accounts | 1282 * | 1008 | 1378 * | 1104 |
-| `issue_grant` | A token mint and 4 recipients, or 4 programs | 1310 * | 1222 | 1406 * | 1318 * |
-| `renew_grant` | 4 recipients, or 4 programs | 1211 | 1154 | 1307 * | 1250 * |
-| `fund_grant` | 3 transfer hook accounts | 1415 * | 1017 | 1511 * | 1113 |
-| `device_call` | A system transfer | 1134 | 1015 | 1230 | 1111 |
-| `stake_sol` | | 1319 * | 1014 | 1415 * | 1110 |
-| `deactivate_stake` | | 1146 | 996 | 1242 * | 1092 |
-| `withdraw_stake` | | 1187 | 1006 | 1283 * | 1102 |
+| `set_devices` | The largest list that keeps a threshold of 3 | Over | Over | Over | Over |
+| `withdraw_sol` | | Fits | Fits | Fits | Fits |
+| `withdraw_token` | 3 transfer hook accounts | Over | Fits | Over | Fits |
+| `issue_grant` | A token mint and 4 recipients, or 4 programs | Over | Fits | Over | Over |
+| `renew_grant` | 4 recipients, or 4 programs | Fits | Fits | Over | Over |
+| `fund_grant` | 3 transfer hook accounts | Over | Fits | Over | Fits |
+| `device_call` | A system transfer | Fits | Fits | Fits | Fits |
+| `stake_sol` | | Over | Fits | Over | Fits |
+| `deactivate_stake` | | Fits | Fits | Over | Fits |
+| `withdraw_stake` | | Fits | Fits | Over | Fits |
 
 As version 0 transactions, `withdraw_sol`, `withdraw_token`,
 `fund_grant`, `device_call`, `stake_sol`, `deactivate_stake` and
@@ -622,12 +626,12 @@ each recipient or program less saves 32 bytes, each passkey device less
 
 | Case | Fee payer | Instruction and list | Version 0 | Over | What fits |
 | --- | --- | --- | --- | --- | --- |
-| Android app | Relayer | `set_devices` of 8 devices | 1277 | 45 | No compute budget instructions, 1225; a device pays, 1181; or 2 devices less |
-| Android app | Relayer | `issue_grant` of 4 recipients or programs | 1240 | 8 | No compute budget instructions, 1188; a device pays, 1144; or 3 entries, 1208 |
-| Cross origin frame | Device | `set_devices` of 8 devices | 1259 | 27 | No compute budget instructions, 1207; or 7 devices |
-| Cross origin frame | Relayer | `set_devices` of 8 devices | 1355 | 123 | A device pays and no compute budget instructions, 1207; 4 devices, 1219; or no compute budget instructions and 5 devices |
-| Cross origin frame | Relayer | `issue_grant` of 4 recipients or programs | 1318 | 86 | A device pays, 1222; no compute budget instructions and 2 entries, 1202; or 1 entry, 1222 |
-| Cross origin frame | Relayer | `renew_grant` of 4 recipients or programs | 1250 | 18 | No compute budget instructions, 1198; a device pays, 1154; or 3 entries, 1218 |
+| Android app | Relayer | `set_devices` of 8 devices | 1277 | 45 | No compute budget instructions, a device pays, or 2 devices less |
+| Android app | Relayer | `issue_grant` of 4 recipients or programs | 1240 | 8 | No compute budget instructions, a device pays, or 3 entries |
+| Cross origin frame | Device | `set_devices` of 8 devices | 1259 | 27 | No compute budget instructions, or 7 devices |
+| Cross origin frame | Relayer | `set_devices` of 8 devices | 1355 | 123 | A device pays and no compute budget instructions, 4 devices, or no compute budget instructions and 5 devices |
+| Cross origin frame | Relayer | `issue_grant` of 4 recipients or programs | 1318 | 86 | A device pays, no compute budget instructions and 2 entries, or 1 entry |
+| Cross origin frame | Relayer | `renew_grant` of 4 recipients or programs | 1250 | 18 | No compute budget instructions, a device pays, or 3 entries |
 
 Every other instruction and fee payer fits both worst cases as a
 version 0 transaction, and every instruction fits with smaller lists.

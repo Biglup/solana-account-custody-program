@@ -68,10 +68,11 @@ anything else the grant vault holds, with no cap.
 - A grant cannot list programs that could act on the grant vault or its
   tokens outside the checks: the system program, SPL Token, Token-2022,
   the associated token account program, the BPF loaders and the custody
-  program itself.
+  program itself, nor the stake, vote and config programs and the stake
+  config account. The list is `FORBIDDEN_PROGRAMS`.
 - A grant vault outlives its grant. A device sweeps or unwinds it after
   the grant is closed or revoked.
-- The program has thirteen instructions, four more than in ADR 0001.
+- The decision adds four instructions to the nine of ADR 0001.
 - A trade needs a device to fund the grant vault first, and the output
   stays in the grant vault until a device sweeps it.
 - The checks trust a listed program not to trade at a bad price. Within

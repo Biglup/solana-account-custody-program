@@ -500,36 +500,13 @@ devices can give, one passkey device plus up to 3 Ed25519 devices, and
 at most 3 (`InvalidThreshold`). An instruction carries at most one
 passkey approval (`TooManyPasskeys`). With these bounds and at most 4
 recipients or 4 programs per grant, never both
-(`RecipientsNeedTransferGrant`), the costliest quorum, two Ed25519
-signers, the first paying the fee, and one passkey with browser client
-data, fits every instruction that needs the threshold in one legacy
-transaction. A relayer fee payer, compute budget instructions, a cross
-origin frame, a long origin, authenticator extensions or transfer hook
-accounts can push the largest instructions over 1232 bytes. As a
-version 0 transaction with a lookup table, under the realistic worst
-cases of an Android app origin of 64 characters or a cross origin frame
-with origin and top origin of 64 characters each, with compute budget
-instructions, every instruction fits with either fee payer except:
-
-- `set_devices` of 8 devices with a relayer in both cases, at 1277 and
-  1355 bytes, and with a device paying in the cross origin frame, at
-  1259 bytes;
-- `issue_grant` of 4 recipients or programs with a relayer in both
-  cases, at 1240 and 1318 bytes;
-- `renew_grant` of 4 recipients or programs with a relayer in the cross
-  origin frame, at 1250 bytes.
-
-A client fits these by leaving out the compute budget instructions, 52
-bytes, by having a device pay, 96 bytes, or by a shorter list, 32 bytes
-per recipient or program and 33 or 34 per device; the table in
-[Design](design.md#transaction-size) gives what fits each case. The
+(`RecipientsNeedTransferGrant`), the costliest quorum fits every
+instruction that needs the threshold in one transaction, though the
+largest `set_devices`, `issue_grant` and `renew_grant` sometimes need
+optional parts left out; see [Design](design.md#transaction-size). The
 account is not locked: the approval's size depends only on the quorum,
-at most two Ed25519 signers and one passkey, and the devices choose the
-new list. From an account of 8 devices with a threshold of 3, under
-either worst case, `set_devices` lowers the threshold to 1 keeping all
-8 devices when a device pays and the compute budget instructions are
-left out, and shrinks the list to 4 devices even with a relayer and
-compute budget instructions, each within 1232 bytes.
+and `set_devices` can always lower the threshold or shrink the device
+list in one transaction.
 
 Tests: `rejects_owner_not_among_devices`,
 `rejects_second_account_for_same_owner`, `rejects_empty_devices`,
@@ -709,10 +686,10 @@ attack, its mitigation and its test, in
 - **Call through another program.** Wrap the approved instruction in a
   call from another program, which the instructions sysvar would not
   show. The program must run at the transaction's top level, with a
-  stack height of `TRANSACTION_LEVEL_STACK_HEIGHT`, and the instruction
-  the sysvar shows as current must be one of this program
-  (`PasskeyNotTopLevel`). The runtime refuses reentry from another
-  program, and `device_call` refuses to call this program
+  stack height of `TRANSACTION_LEVEL_STACK_HEIGHT`
+  (`PasskeyNotTopLevel`), so the instruction the sysvar shows as
+  current is the one being executed. The runtime refuses reentry from
+  another program, and `device_call` refuses to call this program
   (`CallToSelf`). Tests: `refuses_passkey_through_another_program`,
   `rejects_device_call_to_this_program` in
   [calls.rs](../programs/account_custody/tests/calls.rs).
@@ -882,25 +859,13 @@ Tests: `creates_account_paid_by_separate_payer`,
   a passkey raises the nonce, so of two transactions approved at the
   same nonce only the first lands, and the second must be approved
   again.
-- **Passkey approvals are large.** Each carries its client data and a
-  secp256r1 instruction with the signature, the key and the signed
-  message, about 480 bytes in all with Chrome's client data. Under
-  browser conditions a legacy transaction leaves 97 bytes for
-  `stake_sol`, 100 for `fund_grant` and 106 for `issue_grant`. Clients
-  should use a version 0 transaction with a lookup table. Under the
-  realistic worst cases, an Android app origin or a cross origin frame,
-  with compute budget instructions, it leaves `withdraw_sol`,
-  `withdraw_token`, `fund_grant`, `device_call` and the staking
-  instructions at least 119 bytes with either fee payer, at 2 bytes per
-  further account. `set_devices` of 8 devices with a relayer, or in a
-  cross origin frame with any fee payer, `issue_grant` of 4 recipients
-  or programs with a relayer, and `renew_grant` of 4 with a relayer in a
-  cross origin frame do not fit, and a client must leave out the compute
-  budget instructions, have a device pay or send a shorter list; see
-  [Design](design.md#transaction-size).
+- **Passkey approvals are large.** Clients should send them in version
+  0 transactions with a lookup table, and the largest `set_devices`,
+  `issue_grant` and `renew_grant` sometimes need optional parts left
+  out; see [Design](design.md#transaction-size).
 - **The fee payer must be funded.** A quorum's fee payer must hold SOL.
   A device key on a hardware wallet often holds none, and a relayer
-  that pays instead adds 96 bytes to the transaction.
+  that pays instead makes the transaction larger.
 - **Passkey approvals expire.** An approval is usable for at most 600
   seconds, measured by the cluster clock, which can lag wall time. A
   quorum that takes longer to gather must ask the passkey again.
@@ -933,6 +898,10 @@ Tests: `creates_account_paid_by_separate_payer`,
   lock a bounded number of accounts. Every account a call forwards is
   listed in the transaction, so aggregator routes through many accounts
   need address lookup tables, and some may not fit.
+- **Calls add an invocation level.** `call_with_grant` calls the listed
+  program, one level below this program, so a route through a router,
+  an exchange, Token-2022 and a transfer hook can reach the runtime's
+  invocation depth limit and fail.
 - **Relayers order passkey approvals.** A passkey approval binds its
   instruction, not the rest of the transaction or when it lands.
   Whoever submits it, such as a relayer that pays the fee, chooses the
@@ -942,6 +911,15 @@ Tests: `creates_account_paid_by_separate_payer`,
   sent after the price moved. Users should put slippage or minimum
   output bounds in the call data, which the challenge covers, so that
   the call fails at a worse price.
+- **Passkey approvals do not bind the cluster.** The challenge binds
+  the program id but not the cluster, and the program cannot read the
+  genesis hash. When two clusters run the program under the same
+  program id and an account with the same owner key and passkey, a
+  passkey approval seen on one can be replayed on the other until its
+  `valid_until` if the account's nonce matches. Ed25519 approvals are
+  not affected, since a transaction's blockhash is cluster specific.
+  Use a distinct owner key or passkey relying party id per cluster, or
+  deploy each cluster under its own program id.
 - **Passkey approved instructions can be copied.** Anyone who sees a
   transaction approved by passkeys alone can copy the approved
   instruction into their own transaction and land it first; the action

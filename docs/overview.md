@@ -82,13 +82,13 @@ every instruction in a legacy transaction only under browser
 conditions, so clients send passkey approvals as version 0 transactions
 with an address lookup table; even then the largest `set_devices`,
 `issue_grant` and `renew_grant` need some optional parts left out in
-the worst cases, as [Design](design.md#transaction-size) measures. An account of passkeys only has a
-threshold of 1: any one of its passkeys acts alone. A device that
-approves twice counts once, and a signer that is not a device counts
-for nothing.
-Closing a grant, revoking every grant and sweeping a grant vault need
-one device, so stopping agents and returning a grant vault's funds to
-the vault never waits for a quorum.
+the worst cases, as [Design](design.md#transaction-size) measures. An
+account of passkeys only has a threshold of 1: any one of its passkeys
+acts alone. A device that approves twice counts once, and a signer that
+is not a device counts for nothing. Closing a grant, revoking every
+grant and sweeping a grant vault need one device, so stopping agents
+and returning a grant vault's funds to the vault never waits for a
+quorum.
 
 The **owner** is the key the account address is derived from. It is a
 Solana key and must sign the creation. After creation it is one device
@@ -176,7 +176,7 @@ devices issues a new one.
 | Threshold | 1 to the approvals the devices can give: one passkey device plus up to 3 Ed25519 devices, at most 3. Set at creation and by `set_devices` |
 | Approvals | The distinct Ed25519 devices among the `device`, `second_device` and `third_device` signers of one instruction, at most 3, plus the passkey device of at most 1 valid passkey approval |
 | Passkey approval | A WebAuthn assertion with the user present flag over the challenge of the instruction, its accounts, the account, the account's nonce and the approval's `valid_until`, whose signature a secp256r1 instruction of the same transaction verifies from its own data. The instruction runs at the transaction's top level. Valid at one nonce only, and only until `valid_until`, which is at most 600 seconds ahead of the clock |
-| Transaction size | A transaction holds at most 1232 bytes. Approved by two Ed25519 signers, the first paying the fee, and one passkey with browser client data, every instruction that needs the threshold fits a legacy transaction with its largest arguments, with 97 bytes left for `stake_sol`, 100 for `fund_grant` and 106 for `issue_grant`. Passkey approvals should use a version 0 transaction with an address lookup table of the static keys. Under the realistic worst cases, an Android app origin of 64 characters or a cross origin frame with origin and top origin of 64 characters each, with compute budget instructions and 16 bytes of authenticator extensions, `withdraw_sol`, `withdraw_token` and `fund_grant` with transfer hook accounts, `device_call`, `stake_sol`, `deactivate_stake` and `withdraw_stake` measure 918 to 1113 bytes with either fee payer. `set_devices` of 8 devices with a relayer or in a cross origin frame, `issue_grant` of 4 recipients or programs with a relayer and `renew_grant` of 4 with a relayer in a cross origin frame take 1240 to 1355 bytes, so a client leaves out the compute budget instructions, has a device pay or sends a shorter list. From any account, `set_devices` can lower the threshold or shrink the device list in one transaction. The fee payer must be a funded key |
+| Transaction size | At most 1232 bytes. Passkey approvals should use a version 0 transaction with an address lookup table; the measured sizes are in [Design](design.md#transaction-size) |
 | Recipients per grant | 0 to 4, no duplicates. An empty list allows any recipient. A call grant lists none |
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
 | Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders, the custody program itself, the stake program, the vote program, the config program or the stake config account |

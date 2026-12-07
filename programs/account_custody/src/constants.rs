@@ -17,7 +17,9 @@
 
 use anchor_lang::{prelude::*, system_program};
 use anchor_spl::{associated_token, token, token_2022};
-use solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, loader_v4};
+use solana_sdk_ids::{
+    bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, config, loader_v4, stake, vote,
+};
 
 /// Seed prefix of the account PDA, followed by the owner key.
 pub const ACCOUNT_SEED: &[u8] = b"account";
@@ -30,6 +32,14 @@ pub const GRANT_SEED: &[u8] = b"grant";
 
 /// Seed prefix of a grant vault PDA, followed by the account key and the little endian grant id.
 pub const GRANT_VAULT_SEED: &[u8] = b"grant_vault";
+
+/// Seed prefix of a stake account PDA, followed by the account key and the little endian stake index.
+pub const STAKE_SEED: &[u8] = b"stake";
+
+/// Address of the stake config account, which the stake program still
+/// takes when it delegates a stake account.
+#[allow(deprecated)]
+pub const STAKE_CONFIG: Pubkey = stake::config::ID;
 
 /// Maximum number of devices an account can hold.
 pub const MAX_DEVICES: usize = 8;
@@ -87,10 +97,12 @@ pub const MIN_PERIOD: i64 = 60;
 /// Programs a grant can never allow calls to.
 ///
 /// They are the system program, SPL Token, Token-2022, the associated token
-/// account program, the BPF loaders and this program. With the grant vault
-/// as signer, each could act on the grant vault or its tokens outside the
-/// grant's bounds, so a grant naming one is refused at issue.
-pub const FORBIDDEN_PROGRAMS: [Pubkey; 9] = [
+/// account program, the BPF loaders, this program, the stake and vote
+/// programs, and the config program with its stake config account. With
+/// the grant vault as signer, each could act on the grant vault, its tokens
+/// or a stake account outside the grant's bounds, so a grant naming one is
+/// refused at issue.
+pub const FORBIDDEN_PROGRAMS: [Pubkey; 13] = [
     system_program::ID,
     token::ID,
     token_2022::ID,
@@ -100,4 +112,8 @@ pub const FORBIDDEN_PROGRAMS: [Pubkey; 9] = [
     bpf_loader_deprecated::ID,
     loader_v4::ID,
     crate::ID_CONST,
+    stake::ID,
+    vote::ID,
+    config::ID,
+    STAKE_CONFIG,
 ];

@@ -559,6 +559,10 @@ fn rejects_every_forbidden_program() {
         pubkey!("BPFLoader1111111111111111111111111111111111"),
         pubkey!("LoaderV411111111111111111111111111111111111"),
         account_custody::ID,
+        pubkey!("Stake11111111111111111111111111111111111111"),
+        pubkey!("Vote111111111111111111111111111111111111111"),
+        pubkey!("Config1111111111111111111111111111111111111"),
+        pubkey!("StakeConfig11111111111111111111111111111111"),
     ];
 
     for program in forbidden {

@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Signer seeds of vaults and grant vaults, and the transfers they sign.
+//! Signer seeds of vaults, grant vaults and stake accounts, and the
+//! transfers they sign.
 
 use std::slice;
 
@@ -28,7 +29,7 @@ use anchor_spl::{
 };
 use spl_transfer_hook_interface::onchain::add_extra_accounts_for_execute_cpi;
 
-use crate::constants::{GRANT_VAULT_SEED, VAULT_SEED};
+use crate::constants::{GRANT_VAULT_SEED, STAKE_SEED, VAULT_SEED};
 
 /// Returns the signer seeds of the vault of the account at `account`.
 pub fn vault_seeds<'a>(account: &'a Pubkey, bump: &'a u8) -> [&'a [u8]; 3] {
@@ -44,6 +45,12 @@ pub fn grant_vault_seeds<'a>(account: &'a Pubkey, id: &'a [u8; 8], bump: &'a u8)
         id,
         slice::from_ref(bump),
     ]
+}
+
+/// Returns the signer seeds of stake account `index`, as little endian
+/// bytes, of the account at `account`.
+pub fn stake_seeds<'a>(account: &'a Pubkey, index: &'a [u8; 4], bump: &'a u8) -> [&'a [u8]; 4] {
+    [STAKE_SEED, account.as_ref(), index, slice::from_ref(bump)]
 }
 
 /// Transfers `amount` lamports from `from`, a vault or grant vault signed

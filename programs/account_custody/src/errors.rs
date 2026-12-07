@@ -20,8 +20,9 @@ use anchor_lang::prelude::*;
 /// Custom errors of the account custody program.
 #[error_code]
 pub enum CustodyError {
-    /// The signer is not one of the account's devices.
-    #[msg("Signer is not a device of this account")]
+    /// No device of the account approves the instruction, or a passkey
+    /// approval's key is not one of the account's devices.
+    #[msg("Signer or passkey is not a device of this account")]
     NotDevice,
     /// The device list has more entries than allowed.
     #[msg("Too many devices")]
@@ -114,7 +115,7 @@ pub enum CustodyError {
     /// The threshold is zero or above the approvals the devices can give.
     #[msg("Threshold must be 1 to the approvals the devices can give")]
     InvalidThreshold,
-    /// Fewer distinct devices signed than the account's threshold.
+    /// Fewer distinct devices approved than the account's threshold.
     #[msg("Not enough device approvals")]
     NotEnoughApprovals,
     /// A passkey approval was given while the program does not run at the
@@ -134,8 +135,9 @@ pub enum CustodyError {
     /// the hash of the client data.
     #[msg("Secp256r1 instruction verifies a different message")]
     PasskeyMessageMismatch,
-    /// The authenticator data is too short or its user present flag is unset.
-    #[msg("Authenticator data must have the user present flag")]
+    /// The authenticator data is too short, or its user present flag is
+    /// unset.
+    #[msg("Authenticator data is too short or lacks the user present flag")]
     PasskeyUserNotPresent,
     /// The client data has no single unambiguous `type` of `webauthn.get` or
     /// no single unambiguous `challenge`.

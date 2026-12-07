@@ -1,10 +1,11 @@
 # Design
 
-The program is one Anchor program with fourteen instructions. It stores
+The program is one Anchor program with seventeen instructions. It stores
 two kinds of account and signs for two more, the vault and the grant
-vaults. This document describes them, the checks each instruction makes,
-and how the design maps to the Cardano contract. Terms are defined in
-the [overview](overview.md).
+vaults, and creates stake accounts that the stake program owns. This
+document describes them, the checks each instruction makes, and how the
+design maps to the Cardano contract. Terms are defined in the
+[overview](overview.md).
 Why a custom program rather than an existing one is recorded in
 [ADR 0001](adr/0001-a-custom-program-rather-than-existing-ones.md), and
 why calls are signed by grant vaults in
@@ -20,6 +21,7 @@ why calls are signed by grant vaults in
 | Vault token account | Associated token account of SPL Token or Token-2022 | The tokens of one mint |
 | Grant vault | System account with no data, one per grant id | What a call grant can use. It signs the grant's calls and is the authority of its own token accounts |
 | Grant vault token account | Token account owned by the grant vault | Tokens of one mint, funded by devices, received in calls or sent by anyone |
+| Stake account | Owned by the stake program, one per stake index | SOL from the vault, delegated to a vote account, with the vault as staker and withdrawer |
 
 The structs are in [state.rs](../programs/account_custody/src/state.rs).
 Each device is a `Device`: `Ed25519`, a Solana key that approves by
@@ -52,6 +54,7 @@ Every program address is a PDA of the program. The seed prefixes are in
 | `Grant` | `"grant"`, `CustodyAccount` key, grant id as a little endian `u64` |
 | Vault token account | Associated token account of the vault for the mint and its token program |
 | Grant vault | `"grant_vault"`, `CustodyAccount` key, grant id as a little endian `u64` |
+| Stake account | `"stake"`, `CustodyAccount` key, stake index as a little endian `u32` |
 
 The owner key fixes the account address, so one key creates at most one
 account. The account address fixes the vault, so the vault never moves
@@ -92,6 +95,9 @@ sysvar, checked by address.
 | `fund_grant` | Approving devices, payer | Threshold; the grant's `account` is this account; the grant is a call grant (`NotCallGrant`); the grant is for this mint; the token program is SPL Token or Token-2022; source is the vault's associated token account for the mint and token program; destination is the grant vault's associated token account for the mint and token program, created by the payer if missing | Transfers tokens from the vault to the grant vault |
 | `sweep_grant_vault` | Approving device | One approval; the grant vault derives from this account and the given grant id; the token program is SPL Token or Token-2022; source is a token account of the mint and token program owned by the grant vault; destination is the vault's associated token account for the mint and token program | Transfers the source's whole balance to the destination, closes the source with its rent to the vault, and transfers every lamport of the grant vault to the vault |
 | `device_call` | Approving devices | Threshold; the grant vault derives from this account and the given grant id; the target is executable and not this program (`CallToSelf`) | Calls the target with the grant vault as signer. No cap applies |
+| `stake_sol` | Approving devices | Threshold; the stake account derives from this account and the given index; the rent, clock, stake history and stake config accounts by address; the stake and system programs | Creates the stake account, the vault paying what the address lacks of the amount plus its rent exempt reserve, initializes it with the vault as staker and withdrawer and no lockup, and delegates it to the vote account. See [Staking](#staking) |
+| `deactivate_stake` | Approving devices | Threshold; the stake account derives from this account and the given index and is owned by the stake program; the clock by address; the stake program | Deactivates the stake account, signed by the vault as staker |
+| `withdraw_stake` | Approving devices | Threshold; the stake account derives from this account and the given index and is owned by the stake program; the clock and stake history by address; the stake program | Withdraws the amount from the stake account to the vault, signed by the vault as withdrawer |
 
 `close_grant`, `revoke_all_grants` and `sweep_grant_vault` need one
 approval whatever the threshold, so stopping agents and returning a grant
@@ -143,20 +149,23 @@ checked arithmetic and fail with `Overflow`.
 Outside `call_with_grant` and `device_call`, the only programs the
 program calls are the system program, to create accounts and transfer
 SOL, the mint's token program, SPL Token or Token-2022, for
-`transfer_checked` and `close_account`, and the associated token account
-program, to create a grant vault token account. Anchor checks every one
-of these program ids. A Token-2022 mint's transfer hook program is
-called by Token-2022, not by this program; see
-[Token programs](#token-programs). The vault signs only transfers. A
-grant vault signs only `sweep_grant_vault` transfers and closes, and the
-calls.
+`transfer_checked` and `close_account`, the associated token account
+program, to create a grant vault token account, and the stake program,
+to initialize, delegate, deactivate and withdraw a stake account. Anchor
+checks every one of these program ids. A Token-2022 mint's transfer hook
+program is called by Token-2022, not by this program; see
+[Token programs](#token-programs). The vault signs only transfers, the
+creation of a stake account, and the stake program's delegate,
+deactivate and withdraw of its own stake accounts. A grant vault signs
+only `sweep_grant_vault` transfers and closes, and the calls.
 
 ## Approvals
 
 Every instruction that acts for the devices takes up to three device
 signers and a final `passkeys` argument. `set_devices`, `withdraw_sol`,
-`withdraw_token`, `issue_grant`, `renew_grant`, `fund_grant` and
-`device_call` take three optional signers, `device`, `second_device` and
+`withdraw_token`, `issue_grant`, `renew_grant`, `fund_grant`,
+`device_call`, `stake_sol`, `deactivate_stake` and `withdraw_stake` take
+three optional signers, `device`, `second_device` and
 `third_device`. `close_grant`, `revoke_all_grants` and
 `sweep_grant_vault` take one, `device`. A client leaves an optional
 signer out by passing the program id in its place, Anchor's encoding of
@@ -505,6 +514,9 @@ has no compute budget instructions and no transfer hook accounts.
 | `renew_grant` | 4 recipients, or 4 programs | 1027 | 205 |
 | `fund_grant` | | 1132 | 100 |
 | `device_call` | An empty call | 904 | 328 |
+| `stake_sol` | | 1135 | 97 |
+| `deactivate_stake` | | 962 | 270 |
+| `withdraw_stake` | | 1003 | 229 |
 
 A legacy transaction fits only while what the following add stays
 within what is left:
@@ -518,10 +530,11 @@ within what is left:
 | A fee payer that is not a signing device | 96 |
 | An account new to the transaction, such as a transfer hook account or an account of a called instruction | 33. The test transfer hook's 3 accounts add 99 |
 
-So `fund_grant` and `issue_grant` with their largest arguments leave 100
-and 106 bytes under browser conditions. A relayer alone nearly takes
-them, and a relayer with compute budget instructions, an Android app
-origin or the test transfer hook's accounts exceeds them.
+So `stake_sol`, `fund_grant` and `issue_grant` with their largest
+arguments leave 97, 100 and 106 bytes under browser conditions. A
+relayer alone nearly takes them, and a relayer with compute budget
+instructions, an Android app origin or the test transfer hook's accounts
+exceeds them.
 
 #### Version 0 transactions
 
@@ -551,10 +564,12 @@ app origin and a cross origin frame do not occur together:
 Both have two `Ed25519` signers and one passkey, Chrome's extra field,
 16 bytes of authenticator extensions, compute unit limit and price
 instructions, the test transfer hook's accounts for `withdraw_token` and
-`fund_grant`, and for `device_call` a system transfer from the grant
-vault. The test records the size of each transaction as a legacy and as
-a version 0 transaction with a lookup table, paid by the first `Ed25519`
-signer or by a relayer. Sizes above 1232 bytes are marked with `*`.
+`fund_grant`, for `device_call` a system transfer from the grant vault,
+and for the staking instructions a stake of 2 SOL at a new index, its
+deactivation and the withdrawal of the 2 SOL. The test records the size
+of each transaction as a legacy and as a version 0 transaction with a
+lookup table, paid by the first `Ed25519` signer or by a relayer. Sizes
+above 1232 bytes are marked with `*`.
 
 Android app:
 
@@ -567,6 +582,9 @@ Android app:
 | `renew_grant` | 4 recipients, or 4 programs | 1133 | 1076 | 1229 | 1172 |
 | `fund_grant` | 3 transfer hook accounts | 1337 * | 939 | 1433 * | 1035 |
 | `device_call` | A system transfer | 1056 | 937 | 1152 | 1033 |
+| `stake_sol` | | 1241 * | 936 | 1337 * | 1032 |
+| `deactivate_stake` | | 1068 | 918 | 1164 | 1014 |
+| `withdraw_stake` | | 1109 | 928 | 1205 | 1024 |
 
 Cross origin frame:
 
@@ -579,11 +597,15 @@ Cross origin frame:
 | `renew_grant` | 4 recipients, or 4 programs | 1211 | 1154 | 1307 * | 1250 * |
 | `fund_grant` | 3 transfer hook accounts | 1415 * | 1017 | 1511 * | 1113 |
 | `device_call` | A system transfer | 1134 | 1015 | 1230 | 1111 |
+| `stake_sol` | | 1319 * | 1014 | 1415 * | 1110 |
+| `deactivate_stake` | | 1146 | 996 | 1242 * | 1092 |
+| `withdraw_stake` | | 1187 | 1006 | 1283 * | 1102 |
 
 As version 0 transactions, `withdraw_sol`, `withdraw_token`,
-`fund_grant` and `device_call` fit both worst cases with either fee
-payer, with at least 119 bytes left for further transfer hook accounts
-or accounts of the called instruction, at 2 bytes each.
+`fund_grant`, `device_call`, `stake_sol`, `deactivate_stake` and
+`withdraw_stake` fit both worst cases with either fee payer, with at
+least 119 bytes left for further transfer hook accounts or accounts of
+the called instruction, at 2 bytes each.
 
 Six version 0 transactions do not fit. Their size is in their arguments
 and the approval, which a lookup table does not shrink. A client fits
@@ -623,8 +645,10 @@ in [passkeys.rs](../programs/account_custody/tests/passkeys.rs).
 order and with their signer and writable flags, to the target program,
 mark the grant vault as a signer, and invoke the target with the grant
 vault seeds. Neither ever signs with the vault, so a call reaches only
-what the grant vault holds. A position a call opens in another program
-belongs to that grant vault, and no other grant can sign for it.
+what the grant vault holds. The vault's stake accounts, whose staker and
+withdrawer is the vault, are out of a call's reach for the same reason.
+A position a call opens in another program belongs to that grant vault,
+and no other grant can sign for it.
 
 `device_call` checks only the device approvals, as listed in
 [Approvals](#approvals), and that the target is executable and is not
@@ -684,6 +708,54 @@ The target cannot call back into this program: the runtime refuses
 reentry into a program already on the call stack. The runtime does let
 a program call itself, so `device_call` refuses this program as its
 target, and a grant can never list it.
+
+## Staking
+
+The threshold of devices stakes the vault's SOL with `stake_sol`,
+`deactivate_stake` and `withdraw_stake`. Each takes a stake index, a
+`u32` the devices choose, and works on the stake account at the PDA of
+the account and that index. The stake account is owned by the stake
+program; the program creates it, but the stake program's state, not
+this program's, describes it.
+
+`stake_sol` takes `amount` and a vote account. It creates the stake
+account with the system program, signed by the vault, which pays
+`amount` plus the rent exempt reserve of a stake account, and by the
+stake account's seeds. It then initializes it with the vault as both
+staker and withdrawer, no lockup and no custodian, and delegates it to
+the vote account, signed by the vault as staker. The stake program
+checks the vote account and refuses an amount below its minimum
+delegation. If the address already holds lamports, which anyone can
+send, the vault pays only what it lacks, and the program allocates the
+account and assigns it to the stake program, signed by the stake
+account's seeds; the lamports already there are staked too. The system
+program refuses an address that holds data or belongs to another program
+(`AccountAlreadyInUse`), so a stake account is never overwritten.
+
+`deactivate_stake` and `withdraw_stake` take the stake account as an
+Anchor `Account<StakeAccount>`, owned by the stake program, at the PDA
+of this account and the given index (`ConstraintSeeds`), so neither can
+touch another account's stake account or another index. The vault
+signs the stake program's `Deactivate` as staker and its `Withdraw` as
+withdrawer, and the withdrawal always goes to the vault.
+
+Activation, cooldown, rewards and what can be withdrawn follow the
+stake program's own rules. Stake activates over the epochs after
+`stake_sol` and cools down over the epochs after `deactivate_stake`.
+While any of it is active or cooling down, the stake program refuses a
+withdrawal of it (`InsufficientFunds`). Once it is inactive, the
+devices withdraw any part, or every lamport, which closes the stake
+account and frees its index. Anyone can deactivate a delinquent stake
+with the stake program's `DeactivateDelinquent`, which needs no signer,
+once its vote account has missed votes for 5 epochs. The stake then
+stops earning, and its SOL still withdraws only to the vault.
+
+No instruction changes a stake account's authorities, splits, merges
+or redelegates it. The vault is its only authority, and the vault signs
+only through these instructions, never in a call: `call_with_grant` and
+`device_call` sign with a grant vault. A grant also cannot list the
+stake program, the vote program, the config program or the stake config
+account (`ForbiddenProgram`).
 
 ## Periodic reset
 
@@ -815,8 +887,9 @@ What is dropped, and why:
   The vault PDA replaces the script address. Only the program can sign
   for it, and only through the instructions above.
 - **The stake script.** It gives each Cardano account its own address
-  and reward account. Here the seeds give each owner its own address.
-  Staking is out of scope.
+  and reward account. Here the seeds give each owner its own address,
+  and the devices stake the vault's SOL through stake accounts whose
+  staker and withdrawer is the vault; see [Staking](#staking).
 - **Fee bound.** On Cardano a grant spend is paid from the account's
   funds, so the fee counts against the grant's caps. On Solana the
   transaction fee is paid by the fee payer, a signer of the transaction.
@@ -825,4 +898,4 @@ What is dropped, and why:
   input to an agent spend of the same UTxO. A Solana transaction writes
   to accounts instead of consuming UTxOs, so none are needed.
 
-The program leaves out confidential transfers and staking.
+The program leaves out confidential transfers.

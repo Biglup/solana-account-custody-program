@@ -26,9 +26,11 @@ dependencies = [
  "solana-sdk-ids",
  "solana-sha256-hasher",
  "solana-signer",
+ "solana-stake-interface",
  "solana-system-interface 3.3.0",
  "solana-transaction",
  "solana-transaction-error",
+ "solana-vote-interface",
  "spl-transfer-hook-interface",
  "test_dex",
  "test_hook",
@@ -363,6 +365,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0026a28b86a248dfd046b3e9ac726c5f9c07840b3f66446287c4c8edc13b6224"
 dependencies = [
  "anchor-lang",
+ "borsh",
  "solana-nullable",
  "solana-stake-interface",
  "solana-sysvar 4.2.0",

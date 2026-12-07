@@ -15,8 +15,9 @@ nothing.
 ## Assets
 
 - **Funds.** The SOL in the vault and the tokens in the vault's
-  associated token accounts, and what each grant vault holds: its
-  lamports, its token accounts and positions it owns in other programs.
+  associated token accounts, the SOL in the vault's stake accounts, and
+  what each grant vault holds: its lamports, its token accounts and
+  positions it owns in other programs.
 - **Authority.** The `CustodyAccount`: the device list, the threshold,
   the generation and the passkey nonce.
 - **Grants.** Each `Grant` and its remaining cap.
@@ -28,7 +29,7 @@ nothing.
 - **A grantee** trying to move more than its grant allows, in total or
   within one period, another asset, to another recipient, after expiry
   or after revocation, or, under a call grant, to use a call to reach
-  the vault or another grant's grant vault.
+  the vault, the vault's stake accounts or another grant's grant vault.
 - **A holder of fewer devices than the threshold**, such as a thief of
   one device, trying to act as the account.
 - **A relayer of passkey approvals**, such as a fee payer or anyone who
@@ -70,7 +71,9 @@ Tests: `attack_missing_signer_owner_on_create_account`,
 `rejects_stranger_calling`, `rejects_device_calling_under_grant`,
 `rejects_stranger_funding_grant`, `rejects_stranger_sweeping`,
 `rejects_stranger_device_call` in
-[calls.rs](../programs/account_custody/tests/calls.rs).
+[calls.rs](../programs/account_custody/tests/calls.rs), and
+`rejects_stranger_staking` in
+[staking.rs](../programs/account_custody/tests/staking.rs).
 
 ## Grant and account substitution
 
@@ -203,17 +206,19 @@ Attack. Pass a program posing as the system program or a token
 program, so that it is invoked with the vault's or a grant vault's
 signature. Call a program the grant does not list.
 
-Mitigation. The system and associated token account programs are
+Mitigation. The system, associated token account and stake programs are
 `Program<T>` accounts, and the token program is an
 `Interface<TokenInterface>` account that must be SPL Token or
 Token-2022. Anchor checks their ids. The vault signs only a system
-transfer or a token program `transfer_checked`, and no instruction lets
-a grantee or a device make the vault call another program. Calls to
-other programs are signed only by a grant vault. `call_with_grant`
-calls only an executable program in the grant's `programs`
-(`ProgramNotAllowed`), and `issue_grant` refuses the programs in
-`FORBIDDEN_PROGRAMS`. `device_call` calls any program, at the request
-of the threshold of devices.
+transfer or the creation of a stake account, a token program
+`transfer_checked`, and the stake program's delegate, deactivate and
+withdraw of its own stake accounts, and no instruction lets a grantee or
+a device make the vault call another program. Calls to other programs
+are signed only by a grant vault. `call_with_grant` calls only an
+executable program in the grant's `programs` (`ProgramNotAllowed`), and
+`issue_grant` refuses the programs in `FORBIDDEN_PROGRAMS`.
+`device_call` calls any program, at the request of the threshold of
+devices.
 
 Tests: `attack_program_substitution_fake_token_program`,
 `attack_program_substitution_fake_system_program`, and
@@ -446,7 +451,8 @@ having the grant vault sign a hostile test exchange instruction:
 `attack_call_router_forward_reaches_only_grant_vault`,
 `attack_call_router_forward_bounded_by_caps`,
 `attack_call_withdraw_excess_lamports_token_2022`,
-`attack_call_sync_native_excess_lamports`. In
+`attack_call_sync_native_excess_lamports`,
+`attack_call_cannot_touch_vault_stake`. In
 [properties.rs](../programs/account_custody/tests/properties.rs),
 `call_sequence_never_loses_more_than_cap` sends random sequences of
 honest swaps and hostile calls and checks that the grant vault never
@@ -586,7 +592,9 @@ Tests, in [quorum.rs](../programs/account_custody/tests/quorum.rs):
 `approvals_count_duplicate_device_once`,
 `approvals_ignore_non_devices`, `approvals_count_distinct_devices`,
 `approvals_count_passkeys_with_signers` in
-[state.rs](../programs/account_custody/src/state.rs).
+[state.rs](../programs/account_custody/src/state.rs); and
+`stake_instructions_need_threshold` in
+[staking.rs](../programs/account_custody/tests/staking.rs).
 
 ## Passkey approvals
 
@@ -664,9 +672,12 @@ attack, its mitigation and its test, in
   signing. The program reads the authenticator data only from the
   verified message, all but its last 32 bytes, so a changed flag makes
   the signature fail and the runtime refuses the transaction. Too short
-  authenticator data is refused (`PasskeyUserNotPresent`). Tests:
+  authenticator data is refused (`PasskeyUserNotPresent`), down to a
+  signed message of the client data hash alone, with no authenticator
+  data at all. Tests:
   `runtime_refuses_authenticator_data_changed_after_signing`,
-  `refuses_short_authenticator_data`.
+  `refuses_short_authenticator_data`,
+  `refuses_message_of_client_data_hash_only`.
 - **Alter the client data.** Submit client data other than the signed
   one, such as another origin. The last 32 bytes of the verified message
   must be its SHA-256, and a message shorter than that is refused
@@ -719,10 +730,56 @@ together, and any one passkey device can still close grants, revoke
 every grant and sweep a grant vault. Tests:
 `passkey_approves_withdraw_sol`, `passkey_approves_withdraw_token`,
 `passkey_approves_issue_grant`, `passkey_approves_device_call`,
+`passkey_approves_stake_sol`,
 `passkey_alone_controls_account`, `passkey_and_signer_reach_threshold`,
 `passkey_alone_misses_threshold`,
 `passkey_revokes_all_grants_under_threshold`,
 `signer_approval_leaves_nonce`.
+
+## Staking
+
+Attack. Stake, deactivate or withdraw the vault's stake without the
+threshold of devices. Deactivate or withdraw another account's stake
+account, or another index of the same account. Withdraw stake to an
+address other than the vault, or before it has cooled down. Create a
+stake account over one already in use. Under a call grant, make a
+listed program call the stake program to withdraw, deactivate,
+redelegate or reauthorize a stake account of the vault.
+
+Mitigation. `stake_sol`, `deactivate_stake` and `withdraw_stake` need
+the threshold of devices (`NotEnoughApprovals`). The stake account is
+checked against the seeds of this account and the given index
+(`ConstraintSeeds`), and against the stake program as owner. The vault
+is the stake account's only staker and withdrawer, and `withdraw_stake`
+withdraws only to the vault. The stake program refuses to withdraw stake
+that is active or cooling down (`InsufficientFunds`), and the system
+program refuses to allocate a stake account at an address in use
+(`AccountAlreadyInUse`). Lamports sent to an unused address do not block
+its index: the vault pays only what the stake account lacks, and the
+lamports already there are staked with it. Anyone can deactivate a
+delinquent stake with the stake program's `DeactivateDelinquent` once
+its vote account has missed votes for 5 epochs, which stops its rewards
+but cannot move its SOL. A call is signed only by a grant vault, never
+by the vault, so the stake program refuses a call's withdraw,
+deactivate, delegate or authorize of the vault's stake account
+(`MissingRequiredSignature`), whether the call names the vault as
+authority without its signature or the grant vault in its place. A grant
+also cannot list the stake program, the vote program, the config program
+or the stake config account (`ForbiddenProgram`).
+
+Tests, in [staking.rs](../programs/account_custody/tests/staking.rs):
+`stakes_deactivates_and_withdraws_back_to_vault`,
+`partial_withdrawal_keeps_stake_account`,
+`reuses_index_after_full_withdrawal`, `rejects_index_in_use`,
+`stakes_at_prefunded_index`,
+`rejects_stake_leaving_vault_below_rent_exemption`,
+`stake_instructions_need_threshold`, `rejects_stranger_staking`,
+`rejects_stake_account_of_another_index`,
+`rejects_stake_account_of_another_account`,
+`rejects_withdrawal_before_deactivation`; and
+`attack_call_cannot_touch_vault_stake`,
+`rejects_every_forbidden_program` in
+[grants.rs](../programs/account_custody/tests/grants.rs).
 
 ## Payer
 
@@ -767,9 +824,15 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **The runtime.** The program relies on the Solana runtime for
   signatures, including the secp256r1 signature verification of passkey
   assertions, the instructions sysvar, the stack height, account
-  ownership, the clock and the system, SPL Token and Token-2022
+  ownership, the clock and the system, SPL Token, Token-2022 and stake
   programs. Passkey devices need a cluster where the secp256r1
   precompile is active.
+- **Vote accounts.** The devices choose the vote account a stake is
+  delegated to. Its validator's commission and performance decide the
+  rewards, and the program does not check them. If the validator is
+  delinquent, missing votes for 5 epochs, anyone can deactivate the
+  stake, which then stops earning; its SOL stays withdrawable only to
+  the vault.
 - **Mint authorities.** A Token-2022 mint's permanent delegate can move
   the tokens of the vault and of every grant vault, and a mint's freeze
   authority can freeze their token accounts, whatever the grants say.
@@ -810,18 +873,19 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **Passkey approvals are large.** Each carries its client data and a
   secp256r1 instruction with the signature, the key and the signed
   message, about 480 bytes in all with Chrome's client data. Under
-  browser conditions a legacy transaction leaves 100 bytes for
-  `fund_grant` and 106 for `issue_grant`. Clients should use a version 0
-  transaction with a lookup table. Under the realistic worst cases, an
-  Android app origin or a cross origin frame, with compute budget
-  instructions, it leaves `withdraw_sol`, `withdraw_token`, `fund_grant`
-  and `device_call` at least 119 bytes with either fee payer, at 2 bytes
-  per further account. `set_devices` of 8 devices with a relayer, or in
-  a cross origin frame with any fee payer, `issue_grant` of 4 recipients
+  browser conditions a legacy transaction leaves 97 bytes for
+  `stake_sol`, 100 for `fund_grant` and 106 for `issue_grant`. Clients
+  should use a version 0 transaction with a lookup table. Under the
+  realistic worst cases, an Android app origin or a cross origin frame,
+  with compute budget instructions, it leaves `withdraw_sol`,
+  `withdraw_token`, `fund_grant`, `device_call` and the staking
+  instructions at least 119 bytes with either fee payer, at 2 bytes per
+  further account. `set_devices` of 8 devices with a relayer, or in a
+  cross origin frame with any fee payer, `issue_grant` of 4 recipients
   or programs with a relayer, and `renew_grant` of 4 with a relayer in a
-  cross origin frame do not fit, and a client must leave out the
-  compute budget instructions, have a device pay or send a shorter list;
-  see [Design](design.md#transaction-size).
+  cross origin frame do not fit, and a client must leave out the compute
+  budget instructions, have a device pay or send a shorter list; see
+  [Design](design.md#transaction-size).
 - **The fee payer must be funded.** A quorum's fee payer must hold SOL.
   A device key on a hardware wallet often holds none, and a relayer
   that pays instead adds 96 bytes to the transaction.
@@ -866,6 +930,10 @@ Tests: `creates_account_paid_by_separate_payer`,
   sent after the price moved. Users should put slippage or minimum
   output bounds in the call data, which the challenge covers, so that
   the call fails at a worse price.
+- **Passkey approved instructions can be copied.** Anyone who sees a
+  transaction approved by passkeys alone can copy the approved
+  instruction into their own transaction and land it first; the action
+  is exactly what was approved, but the user's transaction then fails.
 - **Token-2022 extension state is not checked.** A call can change the
   extension state of a grant vault's Token-2022 account, such as its
   required memo or confidential transfer configuration. The checks do
@@ -889,9 +957,9 @@ Tests: `creates_account_paid_by_separate_payer`,
 - **SOL spends go to system accounts.** `spend_sol` refuses a
   destination owned by another program. `withdraw_sol` accepts any
   address.
-- **The vault is subject to rent.** It is a system account with no
-  data. The runtime refuses a `spend_sol` or `withdraw_sol` that would
-  leave it above 0 but below the rent exempt minimum
+- **The vault is subject to rent.** It is a system account with no data.
+  The runtime refuses a `spend_sol`, `withdraw_sol` or `stake_sol` that
+  would leave it above 0 but below the rent exempt minimum
   (`InsufficientFundsForRent`). Emptying it to exactly 0 is allowed. A
   transfer that would leave a new destination below the rent exempt
   minimum is refused the same way. Grantees and devices must size SOL
@@ -900,7 +968,13 @@ Tests: `creates_account_paid_by_separate_payer`,
   `rejects_sol_spend_below_rent_exemption_to_new_address`,
   `withdraws_whole_vault_balance`,
   `rejects_withdrawal_leaving_vault_below_rent_exemption`,
-  `rejects_withdrawal_below_rent_exemption_to_new_address`.
+  `rejects_withdrawal_below_rent_exemption_to_new_address`,
+  `rejects_stake_leaving_vault_below_rent_exemption`.
+- **Stake follows the stake program.** Stake activates and cools down
+  over epochs, under the stake program's rules, and earns or loses what
+  the stake program and the chosen validator decide. SOL in a stake
+  account cannot be spent or granted until it is withdrawn to the
+  vault.
 - **The mint is not checked at issue.** `issue_grant` accepts any key as
   the mint. A grant for a key that is not a mint of SPL Token or
   Token-2022 can never be spent.

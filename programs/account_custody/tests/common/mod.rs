@@ -21,7 +21,7 @@
 
 use account_custody::{
     accounts, instruction, CustodyError, Device, IssueGrantParams, RenewGrantParams, ACCOUNT_SEED,
-    GRANT_SEED, GRANT_VAULT_SEED, ID as PROGRAM_ID, VAULT_SEED,
+    GRANT_SEED, GRANT_VAULT_SEED, ID as PROGRAM_ID, STAKE_CONFIG, STAKE_SEED, VAULT_SEED,
 };
 use anchor_lang::{
     error::{ErrorCode, ERROR_CODE_OFFSET},
@@ -57,11 +57,20 @@ use solana_instructions_sysvar::ID as INSTRUCTIONS_SYSVAR_ID;
 use solana_keypair::Keypair;
 use solana_message::{v0, AddressLookupTableAccount, VersionedMessage};
 use solana_packet::PACKET_DATA_SIZE;
-use solana_sdk_ids::address_lookup_table::ID as ADDRESS_LOOKUP_TABLE_PROGRAM_ID;
+use solana_sdk_ids::{
+    address_lookup_table::ID as ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+    stake::ID as STAKE_PROGRAM_ID,
+    sysvar::{clock, rent, stake_history},
+    vote::ID as VOTE_PROGRAM_ID,
+};
 use solana_signer::Signer;
 use solana_system_interface::error::SystemError;
 use solana_transaction::{versioned::VersionedTransaction, Transaction};
 use solana_transaction_error::TransactionError;
+use solana_vote_interface::{
+    authorized_voters::AuthorizedVoters,
+    state::{VoteStateV4, VoteStateVersions},
+};
 use spl_transfer_hook_interface::error::TransferHookError;
 use std::borrow::Cow;
 use test_dex::{DexError, ID as TEST_DEX_ID, POOL_SEED, POSITION_SEED};
@@ -603,6 +612,133 @@ pub fn device_call_ix(
         },
     );
     forward(ix, inner.accounts, &grant_vault)
+}
+
+/// Derives stake account `index` of `account`.
+pub fn stake_pda(account: &Pubkey, index: u32) -> Pubkey {
+    Pubkey::find_program_address(
+        &[STAKE_SEED, account.as_ref(), &index.to_le_bytes()],
+        &PROGRAM_ID,
+    )
+    .0
+}
+
+/// Creates a vote account at a new address, as the vote program would
+/// store it, and returns its address.
+pub fn create_vote_account(svm: &mut LiteSVM) -> Pubkey {
+    let address = Pubkey::new_unique();
+    let state = VoteStateV4 {
+        node_pubkey: Pubkey::new_unique(),
+        authorized_withdrawer: Pubkey::new_unique(),
+        authorized_voters: AuthorizedVoters::new(0, Pubkey::new_unique()),
+        ..VoteStateV4::default()
+    };
+    let mut data = vec![0; VoteStateV4::size_of()];
+    VoteStateV4::serialize(&VoteStateVersions::V4(Box::new(state)), &mut data)
+        .expect("vote state does not serialize");
+    let account = Account {
+        lamports: svm.minimum_balance_for_rent_exemption(data.len()),
+        data,
+        owner: VOTE_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+    };
+    svm.set_account(address, account)
+        .expect("set vote account failed");
+    address
+}
+
+/// Moves the test clock to the next epoch.
+pub fn next_epoch(svm: &mut LiteSVM) {
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.epoch += 1;
+    svm.set_sysvar(&clock);
+}
+
+/// Builds a `stake_sol` instruction signed by `device` that stakes
+/// `amount` lamports of the vault of `account` in stake account `index`,
+/// delegated to `vote_account`.
+pub fn stake_sol_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    index: u32,
+    vote_account: &Pubkey,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::StakeSol {
+            device: Some(*device),
+            second_device: None,
+            third_device: None,
+            account: *account,
+            vault: vault_pda(account).0,
+            stake_account: stake_pda(account, index),
+            vote_account: *vote_account,
+            rent: rent::ID,
+            clock: clock::ID,
+            stake_history: stake_history::ID,
+            stake_config: STAKE_CONFIG,
+            stake_program: STAKE_PROGRAM_ID,
+            system_program: system_program::ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
+        },
+        instruction::StakeSol {
+            index,
+            amount,
+            passkeys: vec![],
+        },
+    )
+}
+
+/// Builds a `deactivate_stake` instruction of stake account `index` of
+/// `account`, signed by `device`.
+pub fn deactivate_stake_ix(device: &Pubkey, account: &Pubkey, index: u32) -> Instruction {
+    program_ix(
+        accounts::DeactivateStake {
+            device: Some(*device),
+            second_device: None,
+            third_device: None,
+            account: *account,
+            vault: vault_pda(account).0,
+            stake_account: stake_pda(account, index),
+            clock: clock::ID,
+            stake_program: STAKE_PROGRAM_ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
+        },
+        instruction::DeactivateStake {
+            index,
+            passkeys: vec![],
+        },
+    )
+}
+
+/// Builds a `withdraw_stake` instruction of `amount` lamports from stake
+/// account `index` of `account` to its vault, signed by `device`.
+pub fn withdraw_stake_ix(
+    device: &Pubkey,
+    account: &Pubkey,
+    index: u32,
+    amount: u64,
+) -> Instruction {
+    program_ix(
+        accounts::WithdrawStake {
+            device: Some(*device),
+            second_device: None,
+            third_device: None,
+            account: *account,
+            vault: vault_pda(account).0,
+            stake_account: stake_pda(account, index),
+            clock: clock::ID,
+            stake_history: stake_history::ID,
+            stake_program: STAKE_PROGRAM_ID,
+            instructions_sysvar: INSTRUCTIONS_SYSVAR_ID,
+        },
+        instruction::WithdrawStake {
+            index,
+            amount,
+            passkeys: vec![],
+        },
+    )
 }
 
 /// Builds a `fund_grant` instruction of `amount` tokens of `mint`, a mint of

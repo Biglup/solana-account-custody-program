@@ -49,6 +49,7 @@ use litesvm_token::{
 };
 use solana_keypair::Keypair;
 use solana_signer::Signer;
+use solana_stake_interface::{instruction as stake_instruction, state::StakeAuthorize};
 use solana_system_interface::error::SystemError;
 use solana_transaction_error::TransactionError;
 use test_dex::ID as TEST_DEX_ID;
@@ -1839,4 +1840,51 @@ fn attack_call_sync_native_excess_lamports() {
     assert_call_refused(&svm, &pooled, &grant);
     assert_eq!(balance(&svm, &grant_vault_native), lamports);
     assert_eq!(token_balance(&svm, &grant_vault_native), 0);
+}
+
+/// A call cannot withdraw, deactivate, delegate or reauthorize a stake account of the vault.
+#[test]
+fn attack_call_cannot_touch_vault_stake() {
+    let mut svm = setup_with_test_dex();
+    let (pooled, grant) = call_granted(&mut svm);
+    let owner = &pooled.fixture.owner;
+    let address = pooled.fixture.address;
+    let vault = pooled.fixture.vault;
+    transfer_sol(&mut svm, owner, &vault, 2 * DEPOSIT);
+    let vote = create_vote_account(&mut svm);
+    let stake = stake_pda(&address, 0);
+    let staked = stake_sol_ix(&owner.pubkey(), &address, 0, &vote, DEPOSIT);
+    send(&mut svm, &[staked], owner, &[]).expect("stake_sol failed");
+    let deactivate = deactivate_stake_ix(&owner.pubkey(), &address, 0);
+    send(&mut svm, &[deactivate], owner, &[]).expect("deactivate_stake failed");
+    next_epoch(&mut svm);
+    let before = svm.get_account(&stake);
+    let lamports = balance(&svm, &stake);
+    let thief = Pubkey::new_unique();
+
+    for authority in [vault, grant.grant_vault] {
+        let attempts = [
+            stake_instruction::withdraw(&stake, &authority, &thief, lamports, None),
+            stake_instruction::authorize(
+                &stake,
+                &authority,
+                &thief,
+                StakeAuthorize::Withdrawer,
+                None,
+            ),
+            stake_instruction::authorize(&stake, &authority, &thief, StakeAuthorize::Staker, None),
+            stake_instruction::delegate_stake(&stake, &authority, &vote),
+            stake_instruction::deactivate_stake(&stake, &authority),
+        ];
+        for inner in attempts {
+            let forward = forward_ix(without_signer(inner, &vault));
+            assert_transaction_error(
+                call(&mut svm, &pooled, &grant, forward),
+                TransactionError::InstructionError(0, InstructionError::MissingRequiredSignature),
+            );
+        }
+    }
+    assert_eq!(svm.get_account(&stake), before);
+    assert_grant_untouched(&svm, &grant);
+    assert_eq!(balance(&svm, &thief), 0);
 }

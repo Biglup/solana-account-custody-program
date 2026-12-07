@@ -39,6 +39,11 @@ The program solves both problems on chain:
   itself never signs a call, so a call grant puts at risk at most
   everything its grant vault holds, including positions it owns in other
   programs, and the caps bound each call's net outflow.
+- The threshold of devices can **stake** the vault's SOL. Each stake
+  account has the vault as staker and withdrawer, so only the devices
+  can withdraw its SOL, which always returns to the vault. The devices
+  deactivate it, and so can anyone once its validator has missed votes
+  for 5 epochs. No grant or call can reach it.
 
 ## Actors and authority
 
@@ -50,6 +55,7 @@ The program solves both problems on chain:
 | Replace the device list and the threshold | The threshold of devices |
 | Issue or renew a grant | The threshold of devices |
 | Fund a grant vault, call any program with a grant vault as signer | The threshold of devices |
+| Stake the vault's SOL, deactivate a stake account, withdraw from it to the vault | The threshold of devices |
 | Close a grant, revoke every grant, sweep a grant vault back to the vault | Any one device, whatever the threshold |
 | Spend under a transfer grant, or call under a call grant, within its bounds | The grantee of that grant |
 | Pay the rent of a new account, grant or grant vault token account, or a transaction fee | Any payer, which gains no authority |
@@ -170,10 +176,10 @@ devices issues a new one.
 | Threshold | 1 to the approvals the devices can give: one passkey device plus up to 3 Ed25519 devices, at most 3. Set at creation and by `set_devices` |
 | Approvals | The distinct Ed25519 devices among the `device`, `second_device` and `third_device` signers of one instruction, at most 3, plus the passkey device of at most 1 valid passkey approval |
 | Passkey approval | A WebAuthn assertion with the user present flag over the challenge of the instruction, its accounts, the account, the account's nonce and the approval's `valid_until`, whose signature a secp256r1 instruction of the same transaction verifies from its own data. The instruction runs at the transaction's top level. Valid at one nonce only, and only until `valid_until`, which is at most 600 seconds ahead of the clock |
-| Transaction size | A transaction holds at most 1232 bytes. Approved by two Ed25519 signers, the first paying the fee, and one passkey with browser client data, every instruction that needs the threshold fits a legacy transaction with its largest arguments, with 100 bytes left for `fund_grant` and 106 for `issue_grant`. Passkey approvals should use a version 0 transaction with an address lookup table of the static keys. Under the realistic worst cases, an Android app origin of 64 characters or a cross origin frame with origin and top origin of 64 characters each, with compute budget instructions and 16 bytes of authenticator extensions, `withdraw_sol`, `withdraw_token` and `fund_grant` with transfer hook accounts, and `device_call` measure 920 to 1113 bytes with either fee payer. `set_devices` of 8 devices with a relayer or in a cross origin frame, `issue_grant` of 4 recipients or programs with a relayer and `renew_grant` of 4 with a relayer in a cross origin frame take 1240 to 1355 bytes, so a client leaves out the compute budget instructions, has a device pay or sends a shorter list. From any account, `set_devices` can lower the threshold or shrink the device list in one transaction. The fee payer must be a funded key |
+| Transaction size | A transaction holds at most 1232 bytes. Approved by two Ed25519 signers, the first paying the fee, and one passkey with browser client data, every instruction that needs the threshold fits a legacy transaction with its largest arguments, with 97 bytes left for `stake_sol`, 100 for `fund_grant` and 106 for `issue_grant`. Passkey approvals should use a version 0 transaction with an address lookup table of the static keys. Under the realistic worst cases, an Android app origin of 64 characters or a cross origin frame with origin and top origin of 64 characters each, with compute budget instructions and 16 bytes of authenticator extensions, `withdraw_sol`, `withdraw_token` and `fund_grant` with transfer hook accounts, `device_call`, `stake_sol`, `deactivate_stake` and `withdraw_stake` measure 918 to 1113 bytes with either fee payer. `set_devices` of 8 devices with a relayer or in a cross origin frame, `issue_grant` of 4 recipients or programs with a relayer and `renew_grant` of 4 with a relayer in a cross origin frame take 1240 to 1355 bytes, so a client leaves out the compute budget instructions, has a device pay or sends a shorter list. From any account, `set_devices` can lower the threshold or shrink the device list in one transaction. The fee payer must be a funded key |
 | Recipients per grant | 0 to 4, no duplicates. An empty list allows any recipient. A call grant lists none |
 | Programs per grant | 0 to 4, no duplicates. An empty list makes a transfer grant, which allows no calls. Only a token grant may list programs, which makes it a call grant |
-| Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders or the custody program itself |
+| Forbidden programs | A grant cannot list the system program, SPL Token, Token-2022, the associated token account program, the BPF loaders, the custody program itself, the stake program, the vote program, the config program or the stake config account |
 | Per call cap and cap at issue or renewal | Greater than zero. The per call cap must not exceed the cap |
 | Period at issue or renewal | 0, which never refills, or at least 60 seconds |
 | Refill | Before a spend or a call checks the caps, when the period is above zero and the current unix timestamp is at or after `last_reset + period`: the remaining cap is set to the cap and `last_reset` advances by `period * ((now - last_reset) / period)`, the whole periods passed. Unused cap does not carry over |
@@ -188,6 +194,10 @@ devices issues a new one.
 | Transfer fee | The caps count the amount that leaves the vault or grant vault. The recipient receives that amount less the Token-2022 transfer fee |
 | Transfer hook | The caller passes the hook program, its validation account and its extra accounts as remaining accounts. A hook that fails makes the whole transfer fail |
 | Confidential transfers | Not supported |
+| Stake index | Any `u32` whose stake account address holds no data and is owned by the system program. The system program refuses an address in use (`AccountAlreadyInUse`). Lamports already at a free address stay in the stake account and are staked with it. An index is free again once its stake account is emptied |
+| Stake amount | At least the stake program's minimum delegation. The vault pays the amount and the stake account's rent exempt reserve, less what the address already holds |
+| Stake authority | The vault is staker and withdrawer, with no lockup and no custodian. No instruction changes either authority |
+| Stake withdrawal | Only to the vault, and only lamports the stake program frees: none while the stake is active or cooling down. Withdrawing every lamport closes the stake account |
 
 ## Further reading
 

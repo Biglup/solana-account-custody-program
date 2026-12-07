@@ -22,11 +22,12 @@ custom-panic = []
 
 [dependencies]
 anchor-lang = { version = "1.2.2", default-features = false, features = ["init-if-needed", "solana-v4"] }
-anchor-spl = { version = "1.2.2", default-features = false, features = ["associated_token", "token", "token_2022", "solana-v4"] }
+anchor-spl = { version = "1.2.2", default-features = false, features = ["associated_token", "stake", "token", "token_2022", "solana-v4"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 solana-instructions-sysvar = "4.0.0"
 solana-sdk-ids = "3.1.0"
 solana-sha256-hasher = "3.1.0"
+solana-stake-interface = { version = "4.4", features = ["bincode"] }
 spl-transfer-hook-interface = "2.1.0"
 
 [dev-dependencies]
@@ -47,6 +48,7 @@ solana-signer = "3.0"
 solana-system-interface = { version = "3.2", features = ["bincode"] }
 solana-transaction = { version = "4.1", features = ["serde", "wincode"] }
 solana-transaction-error = "3.4"
+solana-vote-interface = { version = "6.1", features = ["bincode"] }
 test_dex = { path = "../test_dex", features = ["no-entrypoint"] }
 test_hook = { path = "../test_hook", features = ["no-entrypoint"] }
 

@@ -25,7 +25,8 @@
 //! and an optional recipient list. A token grant that lists programs is a call
 //! grant instead: its agent key calls those programs with the grant's own
 //! grant vault as signer, bounded by the same caps, and devices fund and
-//! sweep that grant vault.
+//! sweep that grant vault. Devices can also stake the vault's SOL in stake
+//! accounts whose staker and withdrawer is the vault.
 
 pub mod approval;
 pub mod call;
@@ -183,5 +184,38 @@ pub mod account_custody {
         passkeys: Vec<PasskeyApproval>,
     ) -> Result<()> {
         instructions::device_call::handle_device_call(ctx, grant_id, data, passkeys)
+    }
+
+    /// Creates stake account `index` funded from the vault with `amount`
+    /// lamports plus its rent exempt reserve, with the vault as staker and
+    /// withdrawer, and delegates it to the vote account. Needs the
+    /// threshold of devices.
+    pub fn stake_sol(
+        ctx: Context<StakeSol>,
+        index: u32,
+        amount: u64,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::stake_sol::handle_stake_sol(ctx, index, amount, passkeys)
+    }
+
+    /// Deactivates stake account `index`. Needs the threshold of devices.
+    pub fn deactivate_stake(
+        ctx: Context<DeactivateStake>,
+        index: u32,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::deactivate_stake::handle_deactivate_stake(ctx, index, passkeys)
+    }
+
+    /// Transfers `amount` lamports from stake account `index` to the vault,
+    /// closing it when every lamport leaves. Needs the threshold of devices.
+    pub fn withdraw_stake(
+        ctx: Context<WithdrawStake>,
+        index: u32,
+        amount: u64,
+        passkeys: Vec<PasskeyApproval>,
+    ) -> Result<()> {
+        instructions::withdraw_stake::handle_withdraw_stake(ctx, index, amount, passkeys)
     }
 }

@@ -47,6 +47,7 @@ use solana_precompile_error::PrecompileError;
 use solana_sdk_ids::secp256r1_program;
 use solana_sha256_hasher::{hash, hashv};
 use solana_signer::Signer;
+use solana_stake_interface::state::StakeStateV2;
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
 
@@ -55,6 +56,10 @@ const DEPOSIT: u64 = 1_000_000_000;
 
 /// Lamports moved by each withdrawal, enough to fund a new account.
 const AMOUNT: u64 = 10_000_000;
+
+/// Lamports staked by a passkey approved `stake_sol`, at least the stake
+/// program's minimum delegation.
+const STAKE: u64 = 2 * DEPOSIT;
 
 /// Seconds an approval stays valid after it is made.
 const VALIDITY: i64 = 120;
@@ -705,6 +710,22 @@ fn refuses_short_authenticator_data() {
 }
 
 #[test]
+fn refuses_message_of_client_data_hash_only() {
+    let mut svm = setup();
+    let account = passkey_account(&mut svm, 1);
+    let ix = withdraw_ix(&account, &Pubkey::new_unique(), AMOUNT);
+    let mut approval = passkey_approval(&svm, &account, 0, &ix);
+    let message = &approval.message[approval.message.len() - 32..];
+    approval.precompile = signed_precompile_ix(&account.passkey, message);
+
+    assert_custody_error(
+        send_approved(&mut svm, &account.payer, ix, approval),
+        CustodyError::PasskeyUserNotPresent,
+    );
+    assert_eq!(balance(&svm, &account.vault), DEPOSIT);
+}
+
+#[test]
 fn runtime_refuses_authenticator_data_changed_after_signing() {
     let mut svm = setup();
     let account = passkey_account(&mut svm, 1);
@@ -920,6 +941,29 @@ fn passkey_approves_issue_grant() {
 
     let grant: Grant = fetch(&svm, &grant_pda(&account.address, 0).0);
     assert_eq!((grant.grantee, grant.cap), (grantee, AMOUNT));
+    assert_eq!(nonce(&svm, &account.address), 1);
+}
+
+#[test]
+fn passkey_approves_stake_sol() {
+    let mut svm = setup();
+    let account = passkey_account(&mut svm, 1);
+    transfer_sol(&mut svm, &account.owner, &account.vault, STAKE);
+    let vote = create_vote_account(&mut svm);
+    let ix = without_device(stake_sol_ix(
+        &account.owner.pubkey(),
+        &account.address,
+        0,
+        &vote,
+        STAKE,
+    ));
+    let approval = passkey_approval(&svm, &account, 0, &ix);
+
+    send_approved(&mut svm, &account.payer, ix, approval).expect("stake_sol failed");
+
+    let rent = svm.minimum_balance_for_rent_exemption(StakeStateV2::size_of());
+    assert_eq!(balance(&svm, &stake_pda(&account.address, 0)), STAKE + rent);
+    assert_eq!(balance(&svm, &account.vault), DEPOSIT - rent);
     assert_eq!(nonce(&svm, &account.address), 1);
 }
 
@@ -1303,6 +1347,18 @@ fn browser_quorum_fits_legacy_transaction() {
             "device_call",
             device_call_ix(&device, &account, u64::MAX, empty_call),
         ),
+        (
+            "stake_sol",
+            stake_sol_ix(&device, &account, u32::MAX, &Pubkey::new_unique(), u64::MAX),
+        ),
+        (
+            "deactivate_stake",
+            deactivate_stake_ix(&device, &account, u32::MAX),
+        ),
+        (
+            "withdraw_stake",
+            withdraw_stake_ix(&device, &account, u32::MAX, u64::MAX),
+        ),
     ];
 
     let sizes: Vec<(&str, usize)> = cases
@@ -1325,6 +1381,9 @@ fn browser_quorum_fits_legacy_transaction() {
             ("renew_grant of a call grant", 1027),
             ("fund_grant", 1132),
             ("device_call", 904),
+            ("stake_sol", 1135),
+            ("deactivate_stake", 962),
+            ("withdraw_stake", 1003),
         ]
     );
     assert!(sizes.iter().all(|(_, size)| *size <= PACKET_DATA_SIZE));
@@ -1552,6 +1611,7 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
         deposit_hooked_tokens(&mut svm, &account.vault, HookMode::Count, 8 * AMOUNT);
     let address = account.address;
     let first = account.first.pubkey();
+    let vote = create_vote_account(&mut svm);
     let keys = |count: usize| (0..count).map(|_| Pubkey::new_unique()).collect();
     let mut sizes = Vec::new();
 
@@ -1559,11 +1619,14 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
         .into_iter()
         .flat_map(|case| [(case, FeePayer::Device), (case, FeePayer::Relayer)]);
 
-    for (case, fee_payer) in runs {
+    for (run, (case, fee_payer)) in runs.enumerate() {
         let payer = account.signers(fee_payer).0.pubkey();
         let id = fetch::<CustodyAccount>(&svm, &address).next_grant_id;
         let grant_vault = grant_vault_pda(&address, id);
         transfer_sol(&mut svm, &account.relayer, &grant_vault, AMOUNT);
+        let index = u32::try_from(run).expect("too many runs");
+        let funder = funded_keypair(&mut svm);
+        transfer_sol(&mut svm, &funder, &account.vault, STAKE);
         let destination = create_ata(&mut svm, &account.relayer, &mint, &Pubkey::new_unique());
         let devices = quorum_devices(
             &first,
@@ -1673,11 +1736,24 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
                 ),
             ),
             ("device_call", device_call_ix(&first, &address, id, call)),
+            (
+                "stake_sol",
+                stake_sol_ix(&first, &address, index, &vote, STAKE),
+            ),
+            (
+                "deactivate_stake",
+                deactivate_stake_ix(&first, &address, index),
+            ),
+            (
+                "withdraw_stake",
+                withdraw_stake_ix(&first, &address, index, STAKE),
+            ),
         ];
 
         for (name, ix) in cases {
             let (legacy, v0) = send_worst_case(&mut svm, &account, ix, case, fee_payer);
             sizes.push((name, case, fee_payer, legacy, v0));
+            next_epoch(&mut svm);
         }
     }
 
@@ -1748,6 +1824,27 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
                 937
             ),
             (
+                "stake_sol",
+                WorstCase::AndroidApp,
+                FeePayer::Device,
+                1241,
+                936
+            ),
+            (
+                "deactivate_stake",
+                WorstCase::AndroidApp,
+                FeePayer::Device,
+                1068,
+                918
+            ),
+            (
+                "withdraw_stake",
+                WorstCase::AndroidApp,
+                FeePayer::Device,
+                1109,
+                928
+            ),
+            (
                 "set_devices",
                 WorstCase::AndroidApp,
                 FeePayer::Relayer,
@@ -1809,6 +1906,27 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
                 FeePayer::Relayer,
                 1152,
                 1033
+            ),
+            (
+                "stake_sol",
+                WorstCase::AndroidApp,
+                FeePayer::Relayer,
+                1337,
+                1032
+            ),
+            (
+                "deactivate_stake",
+                WorstCase::AndroidApp,
+                FeePayer::Relayer,
+                1164,
+                1014
+            ),
+            (
+                "withdraw_stake",
+                WorstCase::AndroidApp,
+                FeePayer::Relayer,
+                1205,
+                1024
             ),
             (
                 "set_devices",
@@ -1874,6 +1992,27 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
                 1015
             ),
             (
+                "stake_sol",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Device,
+                1319,
+                1014
+            ),
+            (
+                "deactivate_stake",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Device,
+                1146,
+                996
+            ),
+            (
+                "withdraw_stake",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Device,
+                1187,
+                1006
+            ),
+            (
                 "set_devices",
                 WorstCase::CrossOriginFrame,
                 FeePayer::Relayer,
@@ -1935,6 +2074,27 @@ fn worst_case_quorum_runs_in_v0_transaction_with_lookup_table() {
                 FeePayer::Relayer,
                 1230,
                 1111
+            ),
+            (
+                "stake_sol",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Relayer,
+                1415,
+                1110
+            ),
+            (
+                "deactivate_stake",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Relayer,
+                1242,
+                1092
+            ),
+            (
+                "withdraw_stake",
+                WorstCase::CrossOriginFrame,
+                FeePayer::Relayer,
+                1283,
+                1102
             ),
         ]
     );
